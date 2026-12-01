@@ -1166,7 +1166,15 @@
     "hook_never_run": "Este hook aún no se ha ejecutado.",
     "surface_loading": "Cargando {{name}}…",
     "surface_unavailable": "{{name}} no pudo cargar su interfaz. Puede que la versión instalada no la incluya.",
-    "surface_navigated": "{{name}} intentó reemplazar su panel con una página cargada desde otro sitio. Se detuvo y desconectó; avisa al administrador de tu espacio de trabajo."
+    "surface_navigated": "{{name}} intentó reemplazar su panel con una página cargada desde otro sitio. Se detuvo y desconectó; avisa al administrador de tu espacio de trabajo.",
+    "dock_open": "Abrir {{name}}",
+    "dock_close": "Contraer panel",
+    "dock_pin": "Fijar panel abierto",
+    "dock_unpin": "Desfijar panel",
+    "dock_left": "Acoplar al borde izquierdo",
+    "dock_right": "Acoplar al borde derecho",
+    "dock_drag": "Arrastra verticalmente para mover",
+    "dock_resize": "Arrastra para cambiar el tamaño"
   },
   "wakeups": {
     "title": "Activaciones",

@@ -1252,7 +1252,15 @@
     "hook_never_run": "This hook has not run yet.",
     "surface_loading": "Loading {{name}}...",
     "surface_unavailable": "{{name}} could not load its interface. The installed version may not include it.",
-    "surface_navigated": "{{name}} tried to replace its panel with a page loaded from elsewhere. It has been stopped and disconnected — tell your workspace admin."
+    "surface_navigated": "{{name}} tried to replace its panel with a page loaded from elsewhere. It has been stopped and disconnected — tell your workspace admin.",
+    "dock_open": "Open {{name}}",
+    "dock_close": "Collapse panel",
+    "dock_pin": "Pin panel open",
+    "dock_unpin": "Unpin panel",
+    "dock_left": "Dock to left edge",
+    "dock_right": "Dock to right edge",
+    "dock_drag": "Drag vertically to reposition",
+    "dock_resize": "Drag to resize"
   },
   "wakeups": {
     "title": "Wakeups",

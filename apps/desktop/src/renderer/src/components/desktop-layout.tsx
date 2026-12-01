@@ -26,6 +26,7 @@ import {
 } from "@multica/views/layout";
 import { SearchCommand } from "@multica/views/search";
 import { FloatingChat } from "@multica/views/chat";
+import { PluginSidebarDock } from "@multica/views/plugins";
 import { StarPrompt } from "@multica/views/star-prompt";
 import { WorkspaceTrialNotices } from "@multica/views/billing";
 import { WhatsNewDeck } from "@multica/views/whats-new";
@@ -333,6 +334,7 @@ export function DesktopShell() {
                     <NavigationProgress />
                     {slug && <WorkspaceTrialNotices />}
                     <TabContent />
+                    {slug && <PluginSidebarDock />}
                     {slug && <FloatingChat />}
                     {slug && <StarPrompt />}
                     {slug && <WhatsNewDeck />}
