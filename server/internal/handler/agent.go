@@ -656,7 +656,12 @@ type AgentTaskResponse struct {
 	InitiatorID    string `json:"initiator_id,omitempty"`    // originator user UUID
 	InitiatorName  string `json:"initiator_name,omitempty"`  // originator display name
 	InitiatorEmail string `json:"initiator_email,omitempty"` // originator email
-	Kind           string `json:"kind"`                      // source discriminator: "comment" | "autopilot" | "chat" | "quick_create" | "doc_comment" | "direct" — quick-create remains stable after its result issue is linked
+	// Delegator* name the agent that handed this issue to its agent assignee
+	// (resolveIssueDelegator), so the run knows whom to ask when it is stuck.
+	// Empty for human handoffs, non-assignee runs, and old servers.
+	DelegatorAgentID   string `json:"delegator_agent_id,omitempty"`
+	DelegatorAgentName string `json:"delegator_agent_name,omitempty"`
+	Kind               string `json:"kind"` // source discriminator: "comment" | "autopilot" | "chat" | "quick_create" | "doc_comment" | "direct" — quick-create remains stable after its result issue is linked
 	// Attribution is the resolved accountable-human provenance for this run
 	// (MUL-4302 §9): the source label + precise flag, the initiator (accountable)
 	// and originator refs, the evidence pointer, and lineage. Always present (the

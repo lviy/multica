@@ -3922,6 +3922,10 @@ func (h *Handler) buildClaimedTaskResponse(r *http.Request, task *db.AgentTaskQu
 		if issue.AssigneeID.Valid {
 			resp.IssueAssigneeID = uuidToString(issue.AssigneeID)
 		}
+		if delegator, ok := h.resolveIssueDelegator(r.Context(), issue, *task); ok {
+			resp.DelegatorAgentID = uuidToString(delegator.ID)
+			resp.DelegatorAgentName = delegator.Name
+		}
 		if issue.ParentIssueID.Valid {
 			resp.ParentIssue, parentIssueNumber = h.loadClaimParentIssue(r.Context(), task, issue)
 		}
@@ -6316,7 +6320,7 @@ func keepReplayableAgentTriggers(triggers []commentAgentTrigger, planned bool) [
 		case commentTriggerSourceMentionAgent, commentTriggerSourceMentionSquadLeader:
 			filtered = append(filtered, trigger)
 		case commentTriggerSourceIssueAssignee, commentTriggerSourceThreadParent:
-			if planned && trigger.NonLeaderAgentReply {
+			if planned && trigger.AwaitedAgentReply {
 				filtered = append(filtered, trigger)
 			}
 		}

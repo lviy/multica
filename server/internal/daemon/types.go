@@ -229,6 +229,12 @@ type Task struct {
 	AgentGitIdentityMode string `json:"agent_git_identity_mode,omitempty"`
 	GitHubBotName        string `json:"github_bot_name,omitempty"`
 	GitHubBotEmail       string `json:"github_bot_email,omitempty"`
+	// Delegator* name the agent that handed this issue to this run's agent
+	// (the issue's agent assignee). Rendered per turn as ## Delegated by so
+	// the run knows whom to ask when it is stuck. Empty for human handoffs,
+	// non-assignee runs, and old servers.
+	DelegatorAgentID   string `json:"delegator_agent_id,omitempty"`
+	DelegatorAgentName string `json:"delegator_agent_name,omitempty"`
 	// AuthToken is the task-scoped credential the server mints at claim time.
 	// The daemon injects it into the spawned agent as MULTICA_TOKEN so the
 	// agent never sees the daemon's own (often workspace-owner) credential.

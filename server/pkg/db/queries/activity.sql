@@ -54,6 +54,17 @@ SELECT EXISTS (
     AND details->>'task_id' = @task_id::text
 ) AS exists;
 
+-- name: GetLastAssignmentTo :one
+-- Who most recently handed the issue to this assignee. Issue creation records
+-- no assignee row, so no row means the assignee was set when the issue was
+-- created and its creator handed it over.
+SELECT actor_type, actor_id FROM activity_log
+WHERE issue_id = @issue_id
+  AND action = 'assignee_changed'
+  AND details->>'to_id' = @assignee_id::text
+ORDER BY created_at DESC, id DESC
+LIMIT 1;
+
 -- name: GetLastIssueStatusChange :one
 -- Who last changed an issue's status, and to what: names the mover when an
 -- agent's status change is refused because the issue left its step (MUL-7420).

@@ -12,7 +12,7 @@ import (
 )
 
 func TestGuestSquadWorkerReplayRequiresPlannedInput_GH8301(t *testing.T) {
-	trigger := commentAgentTrigger{Source: commentTriggerSourceThreadParent, NonLeaderAgentReply: true}
+	trigger := commentAgentTrigger{Source: commentTriggerSourceThreadParent, AwaitedAgentReply: true}
 	if got := keepReplayableAgentTriggers([]commentAgentTrigger{trigger}, false); len(got) != 0 {
 		t.Fatal("timestamp-only guest worker reply must not replay")
 	}

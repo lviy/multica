@@ -2010,10 +2010,11 @@ type commentAgentTrigger struct {
 	Source         commentAgentTriggerSource
 	Squad          *db.Squad
 	AlreadyPending bool
-	// NonLeaderAgentReply marks an agent comment routed back to a squad leader
-	// from worker context. The worker need not be a squad member. Completion may
-	// replay it only if creation recorded it as a planned input.
-	NonLeaderAgentReply bool
+	// AwaitedAgentReply marks an agent comment routed back to a waiting agent
+	// (a squad leader from worker context, or an asking agent whose question
+	// explicitly mentioned the replier). Completion may replay it only if
+	// creation recorded it as a planned input.
+	AwaitedAgentReply bool
 }
 
 type commentTriggerComputeOptions struct {
@@ -2895,7 +2896,7 @@ func (h *Handler) resolveCommentTriggerEnqueueNow(ctx context.Context, issue db.
 			}
 			// No same-head QUEUED row to fold into (merge missed). The two paths
 			// resolve differently.
-			if !lostRace && !trigger.NonLeaderAgentReply {
+			if !lostRace && !trigger.AwaitedAgentReply {
 				// (b) AlreadyPending path: this comment arrived AFTER its task, so
 				// it is newer than the task and completion reconcile covers it by
 				// timestamp; MUL-4195 leaves the claimed task untouched. Defer to
@@ -3446,10 +3447,15 @@ func (h *Handler) routeAgentCommentFallback(ctx context.Context, issue db.Issue,
 	}
 	if issue.AssigneeType.Valid && issue.AssigneeType.String == "squad" {
 		if trigger, ok := h.routeAssignedSquadLeaderFallback(ctx, issue, actorType, actorID, opts); ok {
-			trigger.NonLeaderAgentReply = actorType == "agent" && actorID != uuidToString(trigger.Agent.ID)
+			trigger.AwaitedAgentReply = actorType == "agent" && actorID != uuidToString(trigger.Agent.ID)
 			if memberHandoff {
 				opts.handoffPlan.add(squadHandoffRecord{kind: squadHandoffKindLeader, toType: "agent", toID: trigger.Agent.ID, agentID: trigger.Agent.ID})
 			}
+			return []commentAgentTrigger{trigger}
+		}
+	}
+	if actorType == "agent" {
+		if trigger, ok := h.routeAnswerToAskingAgent(ctx, issue, parentComment, actorID, opts); ok {
 			return []commentAgentTrigger{trigger}
 		}
 	}
@@ -3524,7 +3530,7 @@ func (h *Handler) replayAcceptedAgentFallback(ctx context.Context, issue db.Issu
 		return nil
 	}
 	for _, trigger := range h.agentCommentFallbackTriggers(ctx, issue, content, parentComment, actorType, actorID, opts) {
-		if uuidToString(trigger.Agent.ID) == agentID && trigger.NonLeaderAgentReply {
+		if uuidToString(trigger.Agent.ID) == agentID && trigger.AwaitedAgentReply {
 			return []commentAgentTrigger{trigger}
 		}
 	}
@@ -3572,6 +3578,41 @@ func (h *Handler) routeReplyToParentAuthor(ctx context.Context, issue db.Issue, 
 		trigger.Squad = squad
 	}
 	return trigger, true
+}
+
+// routeAnswerToAskingAgent hands an agent's direct reply back to the agent
+// whose comment it answers, when that comment explicitly @mentioned the
+// replier. The mention is what makes the reply an answer someone is waiting
+// for: an assignee asking the agent that delegated to it, say, would otherwise
+// never hear back unless the answer happened to @mention it again.
+//
+// One hop per question: the asker's own follow-up sits under a comment that
+// does not mention it, so it routes nowhere unless it asks again explicitly.
+// Plain agent replies, and agent replies under member comments, still route
+// nowhere — agent acknowledgements must not self-expand (MUL-4304).
+func (h *Handler) routeAnswerToAskingAgent(ctx context.Context, issue db.Issue, parent *db.Comment, authorID string, opts commentTriggerComputeOptions) (commentAgentTrigger, bool) {
+	if parent == nil || parent.AuthorType != "agent" || !parent.AuthorID.Valid ||
+		parent.DeletedAt.Valid || uuidToString(parent.AuthorID) == authorID {
+		return commentAgentTrigger{}, false
+	}
+	if !mentionsAgent(util.ParseMentions(parent.Content), authorID) {
+		return commentAgentTrigger{}, false
+	}
+	trigger, ok := h.routeReplyToParentAuthor(ctx, issue, parent, "agent", authorID, opts)
+	if !ok {
+		return commentAgentTrigger{}, false
+	}
+	trigger.AwaitedAgentReply = true
+	return trigger, true
+}
+
+func mentionsAgent(mentions []util.Mention, agentID string) bool {
+	for _, m := range mentions {
+		if m.Type == "agent" && m.ID == agentID {
+			return true
+		}
+	}
+	return false
 }
 
 // squadLeaderRoleOfAuthoringTask reports the squad a reply should continue
@@ -3667,7 +3708,7 @@ func (h *Handler) routeGuestSquadLeaderFallback(ctx context.Context, issue db.Is
 	if !ok || trigger.Squad == nil {
 		return nil, true
 	}
-	trigger.NonLeaderAgentReply = true
+	trigger.AwaitedAgentReply = true
 	return []commentAgentTrigger{trigger}, true
 }
 

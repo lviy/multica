@@ -294,6 +294,26 @@ func BuildGitIdentityBlockWithAuth(mode, agentName, initiatorName, initiatorGitH
 	return b.String()
 }
 
+// BuildDelegatorBlock names the agent that handed this issue to the run's
+// agent and says when to ask it for help. Without it, an assignee that hit an
+// environment problem its delegator could solve had no idea who that was, and
+// the brief's mention guidance read as "do not pull other agents in" — so it
+// went blocked and waited for a human instead. Per-turn, since a reassignment
+// changes it between runs on the same issue (MUL-5377). Returns "" when the
+// server named no delegator or the id is not a plain token.
+func BuildDelegatorBlock(agentID, name string) string {
+	safeID := sanitizeBriefCodeToken(agentID)
+	safeName := sanitizeNameForBriefMarkdown(name)
+	if safeID == "" || safeName == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("## Delegated by\n\n")
+	fmt.Fprintf(&b, "The agent **%s** handed this issue to you. It planned this work and often knows what the issue body leaves out: how the environment is set up, which credentials, services or paths to use, and what the task is ultimately for.\n\n", safeName)
+	fmt.Fprintf(&b, "When you are stuck on something it could plausibly answer — an environment, dependency or access failure, a missing input, an unclear scope — ask it before you hand the problem to a human: make your question this run's comment, mention `[@%s](mention://agent/%s)` in it, and include what you tried and the exact error. A question you cannot get past is the concrete work a mention exists for. Its reply under your comment wakes you with the answer, so set the issue to `blocked` and end the turn instead of waiting. Do not mention it for progress updates or for problems you can solve yourself.\n\n", safeName, safeID)
+	return b.String()
+}
+
 // writeWorkspaceContext emits the workspace-level system prompt configured
 // by the workspace owner. Trailing whitespace is stripped.
 func writeWorkspaceContext(b *strings.Builder, ctx TaskContextForEnv) {
@@ -1341,7 +1361,7 @@ func writeMentions(b *strings.Builder, docsEnabled bool, kind taskKind) {
 	// discussion runs get this section too, and there the people already
 	// notified are the discussion's earlier writers (NotifyDocComment). The
 	// issue brief separately covers requests for a concrete next action.
-	b.WriteString("A mention pulls someone into work they are not doing yet. Escalate to a human owner, hand another agent a concrete next step, or loop someone in because the user asked. For updates alone, followers already see your comment and completion notifications are platform-owned. Crediting a decision or citing someone's earlier point is prose about them, not work for them. The link form dispatches whoever it names, so a reference stays plain text. A thank-you / sign-off / FYI mention of another agent starts a paid run whose only possible reply is another courtesy. Silence ends conversations.\n\n")
+	b.WriteString("A mention pulls someone into work they are not doing yet. Escalate to a human owner, hand another agent a concrete next step, ask an agent that knows the answer to a question you cannot get past (its direct reply under your comment wakes you), or loop someone in because the user asked. For updates alone, followers already see your comment and completion notifications are platform-owned. Crediting a decision or citing someone's earlier point is prose about them, not work for them. The link form dispatches whoever it names, so a reference stays plain text. A thank-you / sign-off / FYI mention of another agent starts a paid run whose only possible reply is another courtesy. Silence ends conversations.\n\n")
 	if kind == kindIssue {
 		b.WriteString("Before posting, ask who needs to act next. A notification or thread reply alone does not restart the delegating agent. If another agent must act and no workflow handoff, assignment, squad rule, or wakeup already covers the next step, use the mention link for that agent and name that step. Check the dispatch result for intended handoffs. Saving a comment alone does not guarantee delivery. If the result itself finishes the work, stop there.\n\n")
 	}

@@ -85,6 +85,35 @@ func (q *Queries) CreateActivity(ctx context.Context, arg CreateActivityParams) 
 	return i, err
 }
 
+const getLastAssignmentTo = `-- name: GetLastAssignmentTo :one
+SELECT actor_type, actor_id FROM activity_log
+WHERE issue_id = $1
+  AND action = 'assignee_changed'
+  AND details->>'to_id' = $2::text
+ORDER BY created_at DESC, id DESC
+LIMIT 1
+`
+
+type GetLastAssignmentToParams struct {
+	IssueID    pgtype.UUID `json:"issue_id"`
+	AssigneeID string      `json:"assignee_id"`
+}
+
+type GetLastAssignmentToRow struct {
+	ActorType pgtype.Text `json:"actor_type"`
+	ActorID   pgtype.UUID `json:"actor_id"`
+}
+
+// Who most recently handed the issue to this assignee. Issue creation records
+// no assignee row, so no row means the assignee was set when the issue was
+// created and its creator handed it over.
+func (q *Queries) GetLastAssignmentTo(ctx context.Context, arg GetLastAssignmentToParams) (GetLastAssignmentToRow, error) {
+	row := q.db.QueryRow(ctx, getLastAssignmentTo, arg.IssueID, arg.AssigneeID)
+	var i GetLastAssignmentToRow
+	err := row.Scan(&i.ActorType, &i.ActorID)
+	return i, err
+}
+
 const getLastIssueStatusChange = `-- name: GetLastIssueStatusChange :one
 SELECT actor_type, actor_id FROM activity_log
 WHERE issue_id = $1 AND action = 'status_changed'
