@@ -19,6 +19,13 @@ import (
 // (WakesSnooze), the snooze ends instead and the issue is back in the inbox
 // with this row on top. Announce the returned row with NewItemEventType.
 func createIfEligible(ctx context.Context, queries *db.Queries, params db.CreateInboxItemParams) (item db.InboxItem, inserted bool, err error) {
+	quiet, err := suppressSubissueNotification(ctx, queries, params)
+	if err != nil {
+		return db.InboxItem{}, false, err
+	}
+	if quiet {
+		return db.InboxItem{}, false, nil
+	}
 	item, err = queries.CreateInboxItem(ctx, params)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return db.InboxItem{}, false, nil
