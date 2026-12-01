@@ -147,6 +147,26 @@ func BuildOnBehalfOfBlock(name, email string) string {
 	return b.String()
 }
 
+// BuildDelegatorBlock names the agent that handed this issue to the run's
+// agent and says when to ask it for help. Without it, an assignee that hit an
+// environment problem its delegator could solve had no idea who that was, and
+// the brief's mention guidance read as "do not pull other agents in" — so it
+// went blocked and waited for a human instead. Per-turn, since a reassignment
+// changes it between runs on the same issue (MUL-5377). Returns "" when the
+// server named no delegator or the id is not a plain token.
+func BuildDelegatorBlock(agentID, name string) string {
+	safeID := sanitizeBriefCodeToken(agentID)
+	safeName := sanitizeNameForBriefMarkdown(name)
+	if safeID == "" || safeName == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("## Delegated by\n\n")
+	fmt.Fprintf(&b, "The agent **%s** handed this issue to you. It planned this work and often knows what the issue body leaves out: how the environment is set up, which credentials, services or paths to use, and what the task is ultimately for.\n\n", safeName)
+	fmt.Fprintf(&b, "When you are stuck on something it could plausibly answer — an environment, dependency or access failure, a missing input, an unclear scope — ask it before you hand the problem to a human: make your question this run's comment, mention `[@%s](mention://agent/%s)` in it, and include what you tried and the exact error. A question you cannot get past is the concrete work a mention exists for. Its reply under your comment wakes you with the answer, so set the issue to `blocked` and end the turn instead of waiting. Do not mention it for progress updates or for problems you can solve yourself.\n\n", safeName, safeID)
+	return b.String()
+}
+
 // writeWorkspaceContext emits the workspace-level system prompt configured
 // by the workspace owner. Trailing whitespace is stripped.
 func writeWorkspaceContext(b *strings.Builder, ctx TaskContextForEnv) {
@@ -947,7 +967,7 @@ func writeMentions(b *strings.Builder, docsEnabled bool) {
 	// exactly how they find out, and that escalation must stay available
 	// (Elon's review catch on #7245). The cost asymmetry line is what breaks
 	// the ambiguous middle.
-	b.WriteString("A mention pulls someone into work they are not doing yet: escalate to a human owner, hand another agent a concrete new sub-task, loop someone in because the user asked. It is not needed merely to notify — followers of the issue already see your comment, and completion notifications are platform-owned. Nor is it how a name is written — crediting a decision or citing someone's earlier point is prose about them, not work for them; the link form dispatches whoever it names, so a reference stays plain text. A thank-you / sign-off / FYI mention of another agent enqueues a paid run whose only possible reply is another courtesy; a missed mention costs one follow-up ask, a stray one costs a run. Silence ends conversations.\n\n")
+	b.WriteString("A mention pulls someone into work they are not doing yet: escalate to a human owner, hand another agent a concrete new sub-task, ask an agent that knows the answer to a question you cannot get past (its direct reply under your comment wakes you), loop someone in because the user asked. It is not needed merely to notify — followers of the issue already see your comment, and completion notifications are platform-owned. Nor is it how a name is written — crediting a decision or citing someone's earlier point is prose about them, not work for them; the link form dispatches whoever it names, so a reference stays plain text. A thank-you / sign-off / FYI mention of another agent enqueues a paid run whose only possible reply is another courtesy; a missed mention costs one follow-up ask, a stray one costs a run. Silence ends conversations.\n\n")
 }
 
 // writeAttachments emits the Attachments pointer.

@@ -208,6 +208,12 @@ type Task struct {
 	InitiatorID    string `json:"initiator_id,omitempty"`
 	InitiatorName  string `json:"initiator_name,omitempty"`
 	InitiatorEmail string `json:"initiator_email,omitempty"`
+	// Delegator* name the agent that handed this issue to this run's agent
+	// (the issue's agent assignee). Rendered per turn as ## Delegated by so
+	// the run knows whom to ask when it is stuck. Empty for human handoffs,
+	// non-assignee runs, and old servers.
+	DelegatorAgentID   string `json:"delegator_agent_id,omitempty"`
+	DelegatorAgentName string `json:"delegator_agent_name,omitempty"`
 	// AuthToken is the task-scoped credential the server mints at claim time.
 	// The daemon injects it into the spawned agent as MULTICA_TOKEN so the
 	// agent never sees the daemon's own (often workspace-owner) credential.

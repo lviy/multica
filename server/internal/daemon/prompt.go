@@ -72,6 +72,7 @@ func perTurnContextBlocks(task Task, opts promptOpts) string {
 		b.WriteString(sessionContinuityNoticeFor(task))
 	}
 	b.WriteString(execenv.BuildOnBehalfOfBlock(task.InitiatorName, task.InitiatorEmail))
+	b.WriteString(execenv.BuildDelegatorBlock(task.DelegatorAgentID, task.DelegatorAgentName))
 	b.WriteString(execenv.BuildConnectedAppsBlock(task.ConnectedApps))
 	b.WriteString(buildJoinedWakeupsBlock(task.WakeupJoined))
 	b.WriteString(buildProjectWorkflowBlock(task))
@@ -551,6 +552,13 @@ func buildCommentPromptWithOptions(task Task, provider string, opts promptOpts) 
 			quote = "(explicit skill selection only — the selected link was consumed by the skill invocation)"
 		}
 		fmt.Fprintf(&b, "> %s\n\n", quote)
+		// The server routes a direct reply to an agent comment that mentioned
+		// the replier back to its author (routeAnswerToAskingAgent), so the
+		// asker hears the answer without being mentioned again.
+		if task.TriggerAuthorType == "agent" && task.AgentID != "" &&
+			strings.Contains(task.TriggerCommentContent, "mention://agent/"+task.AgentID) {
+			fmt.Fprintf(&b, "%s is asking you directly and is waiting on your answer. Your reply under this comment wakes it with that answer, so do not mention it again. Answer with what it needs to continue — the fix, command, path, credential location or decision — not just a pointer; if you do not know, say so.\n\n", authorLabel)
+		}
 		if editedSinceResume {
 			b.WriteString(buildEditedTriggerNote(task))
 		}

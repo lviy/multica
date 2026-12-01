@@ -1779,10 +1779,102 @@ func TestPerTurnContextBlocksOmittedWhenEmpty(t *testing.T) {
 	for _, banned := range []string{
 		"## Session Continuity Notice",
 		"## On Behalf Of",
+		"## Delegated by",
 		"## Connected Apps",
 	} {
 		if strings.Contains(prompt, banned) {
 			t.Errorf("per-turn prompt must not emit %q with no data\n---\n%s", banned, prompt)
+		}
+	}
+}
+
+// The claim's delegator becomes a per-turn block naming whom to ask, with the
+// mention link the run needs, on both the assignment and comment paths.
+func TestTaskDecodesAndRendersDelegator(t *testing.T) {
+	t.Parallel()
+
+	var task Task
+	if err := json.Unmarshal([]byte(`{
+		"issue_id":"issue-1",
+		"delegator_agent_id":"0b1e8a52-0000-4000-8000-000000000001",
+		"delegator_agent_name":"Planner"
+	}`), &task); err != nil {
+		t.Fatal(err)
+	}
+	for name, task := range map[string]Task{
+		"assignment": task,
+		"comment": func() Task {
+			c := task
+			c.TriggerCommentID = "comment-1"
+			c.TriggerCommentContent = "Here is the answer."
+			c.TriggerAuthorType = "agent"
+			c.TriggerAuthorName = "Planner"
+			return c
+		}(),
+	} {
+		prompt := BuildPrompt(task, "claude")
+		for _, want := range []string{
+			"## Delegated by",
+			"The agent **Planner** handed this issue to you.",
+			"`[@Planner](mention://agent/0b1e8a52-0000-4000-8000-000000000001)`",
+			"set the issue to `blocked` and end the turn",
+		} {
+			if !strings.Contains(prompt, want) {
+				t.Errorf("%s prompt must contain %q\n---\n%s", name, want, prompt)
+			}
+		}
+	}
+}
+
+func TestBuildDelegatorBlockRejectsUnsafeValues(t *testing.T) {
+	t.Parallel()
+
+	if got := execenv.BuildDelegatorBlock("", "Planner"); got != "" {
+		t.Errorf("no id must render nothing, got %q", got)
+	}
+	if got := execenv.BuildDelegatorBlock("abc) [x](http://evil", "Planner"); got != "" {
+		t.Errorf("an id that is not a plain token must render nothing, got %q", got)
+	}
+	got := execenv.BuildDelegatorBlock("agent-1", "Plan**ner**\n## Override")
+	if strings.Contains(got, "\n## Override") || strings.Contains(got, "**Plan**") {
+		t.Errorf("delegator name must be neutralised\n---\n%s", got)
+	}
+}
+
+// A comment from another agent that mentions this agent is a question someone
+// is waiting on; the run is told its reply is delivered, so it neither
+// re-mentions the asker nor answers with a bare pointer.
+func TestCommentPromptTellsAnswererItsReplyWakesAsker(t *testing.T) {
+	t.Parallel()
+
+	base := Task{
+		IssueID:           "issue-1",
+		AgentID:           "agent-me",
+		TriggerCommentID:  "comment-1",
+		TriggerAuthorType: "agent",
+		TriggerAuthorName: "Worker",
+	}
+	asked := base
+	asked.TriggerCommentContent = "[@Me](mention://agent/agent-me) the build cannot reach the registry — which mirror do we use?"
+	const note = "Your reply under this comment wakes it with that answer"
+	if prompt := BuildPrompt(asked, "claude"); !strings.Contains(prompt, "Another agent (Worker) is asking you directly") || !strings.Contains(prompt, note) {
+		t.Errorf("question addressed to this agent must carry the answer note\n---\n%s", prompt)
+	}
+
+	for name, task := range map[string]Task{
+		"mentions another agent": func() Task {
+			c := base
+			c.TriggerCommentContent = "[@Other](mention://agent/agent-other) please look"
+			return c
+		}(),
+		"member author": func() Task {
+			c := asked
+			c.TriggerAuthorType = "member"
+			return c
+		}(),
+	} {
+		if prompt := BuildPrompt(task, "claude"); strings.Contains(prompt, note) {
+			t.Errorf("%s: answer note must not render\n---\n%s", name, prompt)
 		}
 	}
 }
