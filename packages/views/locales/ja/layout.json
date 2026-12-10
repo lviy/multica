@@ -278,5 +278,25 @@
     "copy_table": "表をコピー",
     "copied": "コピーしました",
     "copy_failed": "コピーできませんでした"
+  },
+  "pinned_panel": {
+    "title": "ピン留め",
+    "count_other": "{{count}} 件をピン留め中",
+    "open_panel": "ピン留めパネルを開く",
+    "collapse_panel": "ピン留めパネルを閉じる",
+    "clear_all": "すべて解除",
+    "resize": "ピン留めパネルの幅を変更",
+    "expand_item": "展開",
+    "collapse_item": "折りたたむ",
+    "copy": "コピー",
+    "copied": "コピーしました",
+    "copy_failed": "コピーできませんでした",
+    "jump_to_source": "元の場所へ移動",
+    "unpin": "ピン留めを解除",
+    "kind_selection": "選択範囲",
+    "kind_code": "コード",
+    "kind_table": "表",
+    "kind_chat": "チャット",
+    "kind_comment": "コメント"
   }
 }

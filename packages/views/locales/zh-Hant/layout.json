@@ -278,5 +278,25 @@
     "copy_table": "複製表格",
     "copied": "已複製",
     "copy_failed": "複製失敗"
+  },
+  "pinned_panel": {
+    "title": "已固定",
+    "count_other": "已固定 {{count}} 則內容",
+    "open_panel": "展開右側固定欄",
+    "collapse_panel": "收合右側固定欄",
+    "clear_all": "全部清除",
+    "resize": "調整右側固定欄寬度",
+    "expand_item": "展開內容",
+    "collapse_item": "摺疊內容",
+    "copy": "複製",
+    "copied": "已複製",
+    "copy_failed": "複製失敗",
+    "jump_to_source": "前往原位置",
+    "unpin": "取消固定",
+    "kind_selection": "選取片段",
+    "kind_code": "程式碼區塊",
+    "kind_table": "表格",
+    "kind_chat": "聊天",
+    "kind_comment": "留言"
   }
 }

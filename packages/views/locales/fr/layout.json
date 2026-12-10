@@ -288,5 +288,26 @@
     "copy_table": "Copier le tableau",
     "copied": "Copié",
     "copy_failed": "Impossible de copier"
+  },
+  "pinned_panel": {
+    "title": "Épinglé",
+    "count_one": "{{count}} élément épinglé",
+    "count_other": "{{count}} éléments épinglés",
+    "open_panel": "Ouvrir le panneau épinglé",
+    "collapse_panel": "Réduire le panneau épinglé",
+    "clear_all": "Tout effacer",
+    "resize": "Redimensionner le panneau épinglé",
+    "expand_item": "Développer",
+    "collapse_item": "Réduire",
+    "copy": "Copier",
+    "copied": "Copié",
+    "copy_failed": "Impossible de copier",
+    "jump_to_source": "Aller à la source",
+    "unpin": "Désépingler",
+    "kind_selection": "Sélection",
+    "kind_code": "Code",
+    "kind_table": "Tableau",
+    "kind_chat": "Chat",
+    "kind_comment": "Commentaire"
   }
 }

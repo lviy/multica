@@ -288,5 +288,26 @@
     "copy_table": "Copiar tabla",
     "copied": "Copiado",
     "copy_failed": "No se pudo copiar"
+  },
+  "pinned_panel": {
+    "title": "Fijado",
+    "count_one": "{{count}} elemento fijado",
+    "count_other": "{{count}} elementos fijados",
+    "open_panel": "Abrir panel fijado",
+    "collapse_panel": "Contraer panel fijado",
+    "clear_all": "Borrar todo",
+    "resize": "Cambiar tamaño del panel fijado",
+    "expand_item": "Expandir",
+    "collapse_item": "Contraer",
+    "copy": "Copiar",
+    "copied": "Copiado",
+    "copy_failed": "No se pudo copiar",
+    "jump_to_source": "Ir al origen",
+    "unpin": "Desfijar",
+    "kind_selection": "Selección",
+    "kind_code": "Código",
+    "kind_table": "Tabla",
+    "kind_chat": "Chat",
+    "kind_comment": "Comentario"
   }
 }

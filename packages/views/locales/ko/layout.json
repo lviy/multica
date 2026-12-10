@@ -278,5 +278,25 @@
     "copy_table": "표 복사",
     "copied": "복사했습니다",
     "copy_failed": "복사하지 못했습니다"
+  },
+  "pinned_panel": {
+    "title": "고정됨",
+    "count_other": "고정된 항목 {{count}}개",
+    "open_panel": "고정 패널 열기",
+    "collapse_panel": "고정 패널 접기",
+    "clear_all": "모두 지우기",
+    "resize": "고정 패널 너비 조절",
+    "expand_item": "펼치기",
+    "collapse_item": "접기",
+    "copy": "복사",
+    "copied": "복사했습니다",
+    "copy_failed": "복사하지 못했습니다",
+    "jump_to_source": "원본으로 이동",
+    "unpin": "고정 해제",
+    "kind_selection": "선택 영역",
+    "kind_code": "코드",
+    "kind_table": "표",
+    "kind_chat": "채팅",
+    "kind_comment": "댓글"
   }
 }

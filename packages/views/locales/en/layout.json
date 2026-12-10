@@ -288,5 +288,26 @@
     "copy_table": "Copy table",
     "copied": "Copied",
     "copy_failed": "Couldn't copy"
+  },
+  "pinned_panel": {
+    "title": "Pinned",
+    "count_one": "{{count}} pinned item",
+    "count_other": "{{count}} pinned items",
+    "open_panel": "Open pinned panel",
+    "collapse_panel": "Collapse pinned panel",
+    "clear_all": "Clear all",
+    "resize": "Resize pinned panel",
+    "expand_item": "Expand item",
+    "collapse_item": "Collapse item",
+    "copy": "Copy",
+    "copied": "Copied",
+    "copy_failed": "Couldn't copy",
+    "jump_to_source": "Go to source",
+    "unpin": "Unpin",
+    "kind_selection": "Selection",
+    "kind_code": "Code",
+    "kind_table": "Table",
+    "kind_chat": "Chat",
+    "kind_comment": "Comment"
   }
 }
