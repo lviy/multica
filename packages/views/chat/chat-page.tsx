@@ -449,6 +449,12 @@ export function ChatPage() {
           quickActionsPendingMessageId={quickActionsPending?.message_id ?? null}
           annotations={annotations}
           wakeups={wakeups}
+          pinSource={c.wsId && c.activeSessionId ? {
+            workspaceId: c.wsId,
+            sessionTitle: c.currentSession?.title,
+            agentName: c.activeAgent?.name,
+            sourceRoute: `${wsPaths.chat()}?session=${encodeURIComponent(c.activeSessionId)}`,
+          } : undefined}
         />
       ) : (
         <div

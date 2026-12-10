@@ -1,6 +1,10 @@
 export { PinnedRightPanel } from "./pinned-right-panel";
 export { PinnedPanelCard } from "./pinned-panel-card";
 export {
+  usePinToRightPanel,
+  type RightPanelPinSource,
+} from "./use-pin-to-right-panel";
+export {
   buildSelectionPinTarget,
   detectCodeLanguage,
   extractPinTarget,

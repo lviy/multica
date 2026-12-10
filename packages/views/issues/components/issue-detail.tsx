@@ -3641,7 +3641,9 @@ export function IssueDetail({ issueId, onDelete, inbox, defaultSidebarOpen = tru
           onExpand={() => toggleResolvedExpand(reply.id, true)} /> : <AgentRunComment run={item.run} entering={enteringRunIds.has(item.run.task.id)} standalone
           highlightedId={highlightedId}
           commentProps={reply ? {
-            issueId: id, replyScrollParent: scrollContainerEl, entry: reply, replies: timelineView.threadReplies.get(reply.id) ?? EMPTY_REPLIES,
+            issueId: id, pinWorkspaceId: wsId, pinIssueIdentifier: issue.identifier,
+            pinIssueRoute: paths.issueDetail(issueRouteRef(issue)),
+            replyScrollParent: scrollContainerEl, entry: reply, replies: timelineView.threadReplies.get(reply.id) ?? EMPTY_REPLIES,
             currentUserId: user?.id, canModerate: canModerateComments, onReply: submitReply,
             onReplyAccepted: scrollToTimelineBottom, onEdit: editComment, onDelete: deleteComment,
             onToggleReaction: handleToggleReaction, onCreateSubIssue: guest ? undefined : openCommentSubIssue,
@@ -3672,6 +3674,9 @@ export function IssueDetail({ issueId, onDelete, inbox, defaultSidebarOpen = tru
         <ResolvedToggleReveal id={item.id} toggledRef={recentResolvedToggleRef} className="pb-3" domId={`comment-${item.id}`}>
           <CommentCard
             issueId={id}
+            pinWorkspaceId={wsId}
+            pinIssueIdentifier={issue.identifier}
+            pinIssueRoute={paths.issueDetail(issueRouteRef(issue))}
             replyScrollParent={scrollContainerEl}
             runs={commentRuns.get(item.id) ?? EMPTY_COMMENT_RUNS}
             enteringRunIds={enteringRunIdsByThread.get(item.id)}

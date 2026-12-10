@@ -1,9 +1,9 @@
 "use client";
 
-import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import { UI_MOTION_DURATION } from "@multica/ui/lib/motion";
 import { revealElement } from "./use-run-comment-motion";
-import { CheckCircle2, ChevronRight, CornerUpLeft, ListChevronsDownUp, Copy, Link2, Loader2, MessageSquare, MessageSquarePlus, MoreHorizontal, Pencil, Plus, RotateCcw, SmilePlus, Trash2 } from "@multica/ui/icons";
+import { CheckCircle2, ChevronRight, CornerUpLeft, ListChevronsDownUp, Copy, Link2, Loader2, MessageSquare, MessageSquarePlus, MoreHorizontal, Pencil, Pin, Plus, RotateCcw, SmilePlus, Trash2 } from "@multica/ui/icons";
 import { toast } from "sonner";
 import { Card } from "@multica/ui/components/ui/card";
 import { Button, buttonVariants } from "@multica/ui/components/ui/button";
@@ -70,6 +70,13 @@ import { useAttachmentVersions } from "./deliverables/attachment-versions";
 import { VersionBadge } from "./deliverables/version-badge";
 import { useRunCommentMotion } from "./use-run-comment-motion";
 import { WakeupSourceChip } from "./wakeup-source-chip";
+import {
+  extractPinTarget,
+  shouldDeferPinContextMenu,
+  usePinToRightPanel,
+  type ExtractedPinTarget,
+} from "../../pinned-panel";
+import { isDesktopShell } from "../../platform/local-directory";
 
 const commentActionClassName =
   "text-muted-foreground aria-expanded:bg-transparent aria-expanded:hover:bg-muted dark:aria-expanded:hover:bg-muted/50";
@@ -119,6 +126,10 @@ function StickyHeaderShell({
 
 interface CommentCardProps {
   issueId: string;
+  /** Workspace and issue source metadata for right-panel pinning. */
+  pinWorkspaceId?: string;
+  pinIssueIdentifier?: string;
+  pinIssueRoute?: string;
   replyScrollParent?: HTMLElement | null;
   runs?: CommentRun[];
   runViewState?: InlineCommentRunState;
@@ -649,6 +660,7 @@ function useCommentMenuGroups({
   onReply,
   onAddReaction,
   onCopyLink,
+  onPinToRight,
   onCreateSubIssue,
   onDelete,
 }: {
@@ -661,6 +673,7 @@ function useCommentMenuGroups({
   onReply?: () => void;
   onAddReaction: () => void;
   onCopyLink?: (commentId: string) => void;
+  onPinToRight?: () => void;
   onCreateSubIssue?: (commentId: string, prompt?: string) => void;
   onDelete: () => void;
 }): RowActionItem[][] {
@@ -685,16 +698,24 @@ function useCommentMenuGroups({
       onSelect: () => onCreateSubIssue(entry.id),
     });
   }
-  const share: RowActionItem[] = [{
-    key: "copy",
-    icon: <Copy className="h-3.5 w-3.5" />,
-    label: t(($) => $.comment.copy_action),
-    onSelect: () => {
-      void copyText(entry.content ?? "").then((ok) => {
-        if (ok) toast.success(t(($) => $.comment.copied_toast));
-      });
+  const share: RowActionItem[] = [
+    ...(onPinToRight ? [{
+      key: "pin-right",
+      icon: <Pin className="h-3.5 w-3.5" aria-hidden />,
+      label: t(($) => $.comment.pin_to_right),
+      onSelect: onPinToRight,
+    }] : []),
+    {
+      key: "copy",
+      icon: <Copy className="h-3.5 w-3.5" />,
+      label: t(($) => $.comment.copy_action),
+      onSelect: () => {
+        void copyText(entry.content ?? "").then((ok) => {
+          if (ok) toast.success(t(($) => $.comment.copied_toast));
+        });
+      },
     },
-  }];
+  ];
   if (onCopyLink) {
     share.push({ key: "copy-link", icon: <Link2 className="h-3.5 w-3.5" />, label: t(($) => $.comment.copy_link_action), onSelect: () => onCopyLink(entry.id) });
   }
@@ -713,21 +734,134 @@ function useCommentScope(
   entry: TimelineEntry,
   groups: RowActionItem[][] | null,
   onCreateSubIssue?: (commentId: string, prompt?: string) => void,
+  onPinSelection?: (text: string) => void,
+  readContentActions?: () => RowActionItem[] | undefined,
 ) {
   const { t } = useT("issues");
   return useContextMenuScope(() => groups && {
     label: t(($) => $.comment.actions_label),
     icon: <MessageSquare className="h-3.5 w-3.5" />,
     groups,
-    selectionActions: onCreateSubIssue && entry.comment_type === "comment"
-      ? (text) => [{
-          key: "create-issue",
-          icon: <Plus className="h-3.5 w-3.5" />,
-          label: t(($) => $.comment.create_issue_from_selection),
-          onSelect: () => onCreateSubIssue(entry.id, quoteMarkdown(text)),
-        }]
+    contentActions: readContentActions?.(),
+    selectionActions: (onPinSelection || (onCreateSubIssue && entry.comment_type === "comment"))
+      ? (text) => [
+          ...(onPinSelection ? [{
+            key: "pin-selection",
+            icon: <Pin className="h-3.5 w-3.5" aria-hidden />,
+            label: t(($) => $.comment.pin_selection_to_right),
+            onSelect: () => onPinSelection(text),
+          }] : []),
+          ...(onCreateSubIssue && entry.comment_type === "comment" ? [{
+            key: "create-issue",
+            icon: <Plus className="h-3.5 w-3.5" />,
+            label: t(($) => $.comment.create_issue_from_selection),
+            onSelect: () => onCreateSubIssue(entry.id, quoteMarkdown(text)),
+          }] : []),
+        ]
       : undefined,
   });
+}
+
+function useCommentPinMenu(
+  entry: TimelineEntry,
+  authorName: string,
+  workspaceId?: string,
+  issueIdentifier?: string,
+  issueRoute?: string,
+) {
+  const { t } = useT("issues");
+  const pin = usePinToRightPanel(workspaceId && issueIdentifier && issueRoute ? {
+    workspaceId,
+    sourceKey: `issue-comment:${entry.id}`,
+    sourceKind: "issue-comment",
+    content: entry.content ?? "",
+    attachments: entry.attachments,
+    authorName,
+    sourceLabel: issueIdentifier,
+    sourceRoute: `${issueRoute}#comment-${entry.id}`,
+  } : null);
+  const enabled = pin.enabled && Boolean(
+    (entry.content ?? "").trim() || (entry.attachments?.length ?? 0) > 0,
+  );
+  const [menuTarget, setMenuTarget] = useState<ExtractedPinTarget | null>(null);
+  const contextTargetRef = useRef<{
+    container: Element;
+    target: Element;
+  } | null>(null);
+
+  const targetPinAction = (target: ExtractedPinTarget): RowActionItem => ({
+    key: "pin-target",
+    icon: <Pin className="h-3.5 w-3.5" aria-hidden />,
+    label: target.kind === "selection"
+      ? t(($) => $.comment.pin_selection_to_right)
+      : target.kind === "code"
+        ? t(($) => $.comment.pin_code_to_right)
+        : t(($) => $.comment.pin_table_to_right),
+    onSelect: () => { pin.pinTarget(target); },
+  });
+
+  const readContentActions = () => {
+    if (!enabled || !contextTargetRef.current) return undefined;
+    const target = extractPinTarget({
+      container: contextTargetRef.current.container,
+      target: contextTargetRef.current.target,
+      sourceKey: `issue-comment:${entry.id}`,
+    });
+    return target && target.kind !== "selection" ? [targetPinAction(target)] : undefined;
+  };
+
+  return {
+    onPinToRight: enabled ? pin.pinWhole : undefined,
+    onPinSelection: enabled ? pin.pinSelection : undefined,
+    prepareContextMenu: (event: MouseEvent<HTMLElement>) => {
+      contextTargetRef.current = null;
+      if (!enabled) return shouldOpenRowMenu(event, { deferToContent: true });
+      if (!shouldOpenRowMenu(event)) return false;
+      const target = event.target;
+      if (!(target instanceof Element) || shouldDeferPinContextMenu(target)) return false;
+      const extracted = extractPinTarget({
+        container: event.currentTarget,
+        target,
+        sourceKey: `issue-comment:${entry.id}`,
+      });
+      contextTargetRef.current = { container: event.currentTarget, target };
+      if (isDesktopShell()) {
+        if (!shouldOpenRowMenu(event, { deferToContent: true })) return false;
+        setMenuTarget(null);
+      } else {
+        setMenuTarget(extracted);
+      }
+      return true;
+    },
+    readContentActions,
+    groupsForPointMenu: (baseGroups: RowActionItem[][]) => {
+      if (!enabled || !menuTarget) return baseGroups;
+      const targetActions: RowActionItem[] = [];
+      if (menuTarget.kind === "selection") {
+        targetActions.push({
+          key: "copy-selection",
+          icon: <Copy className="h-3.5 w-3.5" aria-hidden />,
+          label: t(($) => $.comment.copy_selection),
+          onSelect: () => {
+            void copyText(menuTarget.plainText).then((ok) => {
+              if (ok) toast.success(t(($) => $.comment.copied_toast));
+            });
+          },
+        });
+      }
+      targetActions.push(targetPinAction(menuTarget));
+      targetActions.push({
+        key: "pin-whole-target",
+        icon: <Pin className="h-3.5 w-3.5" aria-hidden />,
+        label: t(($) => $.comment.pin_comment_to_right),
+        onSelect: () => { pin.pinWhole(); },
+      });
+      return [
+        targetActions,
+        ...baseGroups.map((group) => group.filter((action) => action.key !== "pin-right")),
+      ];
+    },
+  };
 }
 
 function quoteMarkdown(text: string) {
@@ -754,6 +888,9 @@ function CommentRow({
   runMetadata,
   replyTo,
   issueId,
+  pinWorkspaceId,
+  pinIssueIdentifier,
+  pinIssueRoute,
   entry,
   currentUserId,
   canModerate = false,
@@ -772,6 +909,9 @@ function CommentRow({
   runMetadata?: ReactNode;
   replyTo?: ReactNode;
   issueId: string;
+  pinWorkspaceId?: string;
+  pinIssueIdentifier?: string;
+  pinIssueRoute?: string;
   entry: TimelineEntry;
   currentUserId?: string;
   canModerate?: boolean;
@@ -794,6 +934,14 @@ function CommentRow({
   const locale = useLocale();
   const timeAgo = useTimeAgo();
   const { getActorName } = useActorName();
+  const authorName = entry.actor_name || getActorName(entry.actor_type, entry.actor_id);
+  const pinMenu = useCommentPinMenu(
+    entry,
+    authorName,
+    pinWorkspaceId,
+    pinIssueIdentifier,
+    pinIssueRoute,
+  );
 
   const edit = useEditAttachmentState(issueId, entry, onEdit);
 
@@ -821,10 +969,17 @@ function CommentRow({
     onReply: onFocusReply && afterClose.schedule(onFocusReply),
     onAddReaction: afterClose.schedule(() => setReactionOpen(true)),
     onCopyLink,
+    onPinToRight: pinMenu.onPinToRight,
     onCreateSubIssue,
     onDelete: () => setConfirmDelete(true),
   });
-  const scopeRef = useCommentScope(entry, edit.editing ? null : menuGroups, onCreateSubIssue);
+  const scopeRef = useCommentScope(
+    entry,
+    edit.editing ? null : menuGroups,
+    onCreateSubIssue,
+    pinMenu.onPinSelection,
+    pinMenu.readContentActions,
+  );
 
   const reactions = entry.reactions ?? [];
 
@@ -841,7 +996,7 @@ function CommentRow({
       data-comment-block
       className="pb-3"
       onContextMenu={(e) => {
-        if (edit.editing || !shouldOpenRowMenu(e, { deferToContent: true })) return;
+        if (edit.editing || !pinMenu.prepareContextMenu(e)) return;
         rowMenu.openAtPointer(e);
       }}
     >
@@ -926,7 +1081,7 @@ function CommentRow({
               finalFocus={afterClose.finalFocus}
               className="w-auto min-w-44"
             >
-              <MenuActionGroups groups={menuGroups} primitives={dropdownPrimitives} />
+              <MenuActionGroups groups={rowMenu.menu.point ? pinMenu.groupsForPointMenu(menuGroups) : menuGroups} primitives={dropdownPrimitives} />
             </DropdownMenuContent>
           </DropdownMenu>
           <DeleteCommentDialog
@@ -1161,6 +1316,9 @@ function AgentRunCommentImpl({ run, standalone = false, commentProps, entering =
 
 function CommentCardImpl({
   issueId,
+  pinWorkspaceId,
+  pinIssueIdentifier,
+  pinIssueRoute,
   replyScrollParent,
   runs = EMPTY_COMMENT_RUNS,
   runViewState,
@@ -1187,6 +1345,14 @@ function CommentCardImpl({
   const locale = useLocale();
   const timeAgo = useTimeAgo();
   const { getActorName } = useActorName();
+  const authorName = entry.actor_name || getActorName(entry.actor_type, entry.actor_id);
+  const pinMenu = useCommentPinMenu(
+    entry,
+    authorName,
+    pinWorkspaceId,
+    pinIssueIdentifier,
+    pinIssueRoute,
+  );
   const replyTarget = useCommentDraftStore((s) => s.drafts[`reply:${issueId}:${entry.id}`]?.replyTarget);
   const replyTargetId = replyTarget?.commentId ?? entry.id;
   // A deleted target's tombstone is as gone as a removed row.
@@ -1259,10 +1425,17 @@ function CommentCardImpl({
     onReply: currentUserId ? afterClose.schedule(focusReply) : undefined,
     onAddReaction: afterClose.schedule(() => setReactionOpen(true)),
     onCopyLink,
+    onPinToRight: pinMenu.onPinToRight,
     onCreateSubIssue,
     onDelete: () => setConfirmDelete(true),
   });
-  const rootScopeRef = useCommentScope(entry, !open || isDeletedComment(entry) || edit.editing ? null : menuGroups, onCreateSubIssue);
+  const rootScopeRef = useCommentScope(
+    entry,
+    !open || isDeletedComment(entry) || edit.editing ? null : menuGroups,
+    onCreateSubIssue,
+    pinMenu.onPinSelection,
+    pinMenu.readContentActions,
+  );
   // Selected text gets the same "Add to reply" as the selection bubble.
   const threadScopeRef = useContextMenuScope(() => currentUserId ? {
     selectionActions: () => [
@@ -1302,7 +1475,8 @@ function CommentCardImpl({
       highlightedId={highlightedCommentId}
       replyTo={row.replyTo && <ReplyToQuote entry={row.replyTo} onJump={onJumpToComment} />}
       commentProps={row.reply ? {
-        issueId, entry: row.reply, replies: [], currentUserId, canModerate, onReply, onEdit, onDelete,
+        issueId, pinWorkspaceId, pinIssueIdentifier, pinIssueRoute,
+        entry: row.reply, replies: [], currentUserId, canModerate, onReply, onEdit, onDelete,
         onToggleReaction, onCreateSubIssue, onResolveToggle, onCopyLink, highlightedCommentId, enteringRunIds,
       } : undefined} />
   ) : renderReply(row, managedAnchor);
@@ -1323,6 +1497,9 @@ function CommentCardImpl({
         >
           <CommentRow
             issueId={issueId}
+            pinWorkspaceId={pinWorkspaceId}
+            pinIssueIdentifier={pinIssueIdentifier}
+            pinIssueRoute={pinIssueRoute}
             entry={reply}
             runHeader={renderRuns(reply.id, "header")}
             runMetadata={renderRuns(reply.id)}
@@ -1450,7 +1627,7 @@ function CommentCardImpl({
           // Same right-click as a reply's; only while the thread is open, since
           // the menu lives in the open header.
           onContextMenu={(e) => {
-            if (!open || deleted || edit.editing || !shouldOpenRowMenu(e, { deferToContent: true })) return;
+            if (!open || deleted || edit.editing || !pinMenu.prepareContextMenu(e)) return;
             rowMenu.openAtPointer(e);
           }}
         >
@@ -1547,7 +1724,7 @@ function CommentCardImpl({
                       finalFocus={afterClose.finalFocus}
                       className="w-auto min-w-44"
                     >
-                      <MenuActionGroups groups={menuGroups} primitives={dropdownPrimitives} />
+                      <MenuActionGroups groups={rowMenu.menu.point ? pinMenu.groupsForPointMenu(menuGroups) : menuGroups} primitives={dropdownPrimitives} />
                     </DropdownMenuContent>
                   </DropdownMenu>
                   <DeleteCommentDialog

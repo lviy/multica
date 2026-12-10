@@ -17,7 +17,16 @@ import {
 const TEST_RESOURCES = { en: { common: enCommon, chat: enChat } };
 
 const lastMessageListProps = vi.hoisted(() => ({
-  current: null as null | { revealKey?: string | null; enterTransition?: string | null },
+  current: null as null | {
+    revealKey?: string | null;
+    enterTransition?: string | null;
+    pinSource?: {
+      workspaceId: string;
+      sessionTitle?: string;
+      agentName?: string;
+      sourceRoute: string;
+    };
+  },
 }));
 const mockArchiveOutcome = vi.hoisted(() => ({
   current: { moved: false } as
@@ -45,11 +54,18 @@ vi.mock("./components/chat-message-list", () => ({
   ChatMessageList: ({
     revealKey,
     enterTransition,
+    pinSource,
   }: {
     revealKey?: string | null;
     enterTransition?: string | null;
+    pinSource?: {
+      workspaceId: string;
+      sessionTitle?: string;
+      agentName?: string;
+      sourceRoute: string;
+    };
   }) => {
-    lastMessageListProps.current = { revealKey, enterTransition };
+    lastMessageListProps.current = { revealKey, enterTransition, pinSource };
     return (
       <div
         data-testid="chat-message-list"
@@ -94,7 +110,7 @@ vi.mock("./components/chat-thread-list", () => ({
   ),
 }));
 const mockCurrentSession = vi.hoisted(() => ({
-  current: null as { id: string; agent_id: string } | null,
+  current: null as { id: string; agent_id: string; title?: string } | null,
 }));
 
 vi.mock("./components/chat-session-header", () => ({
@@ -574,12 +590,19 @@ describe("ChatPage responsive layout", () => {
 describe("ChatPage archive and session transitions", () => {
   it("opens an initial deep-linked session with revealKey and no directional transition", () => {
     mockHasMessages.current = true;
+    mockCurrentSession.current = { id: "session-1", agent_id: "agent-1", title: "Roadmap" };
     storeRef.current = { activeSessionId: "session-1" };
     renderPage("session=session-1");
 
     const list = screen.getByTestId("chat-message-list");
     expect(list).toHaveAttribute("data-reveal-key", "session-1");
     expect(list).toHaveAttribute("data-enter-transition", "");
+    expect(lastMessageListProps.current?.pinSource).toEqual({
+      workspaceId: "ws-1",
+      sessionTitle: "Roadmap",
+      agentName: "Lambda",
+      sourceRoute: "/acme/chat?session=session-1",
+    });
   });
 
   it("applies the 'next' transition when archiving advances to the following thread", () => {

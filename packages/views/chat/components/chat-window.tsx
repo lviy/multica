@@ -14,6 +14,7 @@ import {
   PopoverTrigger,
 } from "@multica/ui/components/ui/popover";
 import { useWorkspaceId } from "@multica/core/hooks";
+import { paths, useWorkspaceSlug } from "@multica/core/paths";
 import { useReducedMotion } from "@multica/core/appearance";
 import { api } from "@multica/core/api";
 import { isAgentRuntimeBound } from "@multica/core/agents";
@@ -78,6 +79,7 @@ const apiLogger = createLogger("chat.api");
 
 export function ChatWindow() {
   const { t } = useT("chat");
+  const workspaceSlug = useWorkspaceSlug();
   const isOpen = useChatStore((s) => s.isOpen);
   const isExpanded = useChatStore((s) => s.isExpanded);
   const setOpen = useChatStore((s) => s.setOpen);
@@ -389,6 +391,12 @@ export function ChatWindow() {
             quickActionsPendingMessageId={quickActionsPending?.message_id ?? null}
             onReady={markContentReady}
             annotations={annotations}
+            pinSource={wsId && activeSessionId && workspaceSlug ? {
+              workspaceId: wsId,
+              sessionTitle: currentSession?.title,
+              agentName: activeAgent?.name,
+              sourceRoute: `${paths.workspace(workspaceSlug).chat()}?session=${encodeURIComponent(activeSessionId)}`,
+            } : undefined}
           >
             <EmptyState
               agent={activeAgent}

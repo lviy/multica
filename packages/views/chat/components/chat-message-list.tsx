@@ -24,6 +24,9 @@ import {
   AlertCircle,
   AlertTriangle,
   ArrowUpRight,
+  Copy,
+  MessageSquare,
+  Pin,
   RotateCw,
 } from "@multica/ui/icons";
 import { CopyCheckIcon } from "@multica/ui/components/common/copy-check-icon";
@@ -64,10 +67,27 @@ import { stripChatQuickActionsProtocol } from "../lib/quick-actions";
 import { useLocale, useT } from "../../i18n";
 import { isAnnotatableChatMessage, type ChatAnnotations } from "./use-chat-annotations";
 import { ChatWakeupCards, ChatWakeupDivider, useWakeupsBySourceTask } from "./chat-wakeups";
+import { useRowMenu, shouldOpenRowMenu } from "../../common/point-menu";
+import { RowActionsPointMenu, type RowActionItem } from "../../common/row-actions-menu";
+import { useContextMenuScope } from "../../common/context-menu-scope";
+import {
+  extractPinTarget,
+  shouldDeferPinContextMenu,
+  usePinToRightPanel,
+  type ExtractedPinTarget,
+} from "../../pinned-panel";
+import { isDesktopShell } from "../../platform/local-directory";
 
 // ─── Public component ────────────────────────────────────────────────────
 
 export type ChatMessageEnterTransition = "next" | "prev" | "fade";
+
+export interface ChatMessagePinSource {
+  workspaceId: string;
+  sessionTitle?: string;
+  agentName?: string;
+  sourceRoute: string;
+}
 
 interface ChatMessageListProps {
   /** Pause bottom-stick effects while a closing floating window fades out. */
@@ -121,6 +141,8 @@ interface ChatMessageListProps {
   annotations?: Pick<ChatAnnotations, "cardRef" | "captureProps" | "popup" | "revealSourceRef">;
   /** The conversation's wakeups: dividers for wakeup turns, cards under the replies that made them. */
   wakeups?: ChatWakeup[];
+  /** Source metadata for pinning settled messages into the right panel. */
+  pinSource?: ChatMessagePinSource;
 }
 
 // ─── Virtuoso chrome ─────────────────────────────────────────────────────
@@ -223,6 +245,7 @@ export function ChatMessageList({
   quickActionsPendingMessageId = null,
   annotations,
   wakeups,
+  pinSource,
 }: ChatMessageListProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const [scrollContainerEl, setScrollContainerEl] = useState<HTMLDivElement | null>(null);
@@ -454,29 +477,24 @@ export function ChatMessageList({
         context={listContext}
         components={LIST_COMPONENTS}
         itemContent={(_, item) => (
-          <div
-            className={cn(CHAT_COLUMN, "py-2")}
-            data-mc="chat-message"
-            data-role={item.kind === "live" ? "assistant" : item.message.role}
-            {...(item.key === liveEndKey ? { [LIVE_END_ROW_ATTR]: "" } : {})}
-          >
-            <MessageBubble
-              item={item}
-              isPending={!!pendingTaskId && item.taskId === pendingTaskId}
-              transformContent={transformContent}
-              onQuickAction={onQuickAction}
-              quickActionsDisabled={quickActionsDisabled}
-              onRegenerateQuickActions={onRegenerateQuickActions}
-              latestAssistantMessageId={latestAssistantMessageId}
-              quickActionsPendingMessageId={quickActionsPendingMessageId}
-              starterCardsMessageId={starterCardsMessageId}
-              annotatable={!!annotations}
-              wakeup={item.kind === "message" && item.message.wakeup_id
-                ? wakeupById.get(item.message.wakeup_id)
-                : undefined}
-              createdWakeups={item.taskId ? wakeupsBySourceTask.get(item.taskId) : undefined}
-            />
-          </div>
+          <ChatMessageRow
+            item={item}
+            isLiveEnd={item.key === liveEndKey}
+            isPending={!!pendingTaskId && item.taskId === pendingTaskId}
+            transformContent={transformContent}
+            onQuickAction={onQuickAction}
+            quickActionsDisabled={quickActionsDisabled}
+            onRegenerateQuickActions={onRegenerateQuickActions}
+            latestAssistantMessageId={latestAssistantMessageId}
+            quickActionsPendingMessageId={quickActionsPendingMessageId}
+            starterCardsMessageId={starterCardsMessageId}
+            annotatable={!!annotations}
+            wakeup={item.kind === "message" && item.message.wakeup_id
+              ? wakeupById.get(item.message.wakeup_id)
+              : undefined}
+            createdWakeups={item.taskId ? wakeupsBySourceTask.get(item.taskId) : undefined}
+            pinSource={pinSource}
+          />
         )}
       />
       </RichContentScrollRootProvider>
@@ -538,6 +556,211 @@ function ChatSkeletonBody() {
 
 // ─── Message bubbles ─────────────────────────────────────────────────────
 
+function ChatMessageRow({
+  item,
+  isLiveEnd,
+  isPending,
+  transformContent,
+  onQuickAction,
+  quickActionsDisabled,
+  onRegenerateQuickActions,
+  latestAssistantMessageId,
+  quickActionsPendingMessageId,
+  starterCardsMessageId,
+  annotatable,
+  wakeup,
+  createdWakeups,
+  pinSource,
+}: {
+  item: ChatRenderItem;
+  isLiveEnd: boolean;
+  isPending: boolean;
+  transformContent?: (content: string) => string;
+  onQuickAction?: (action: ChatQuickAction) => void | Promise<unknown>;
+  quickActionsDisabled: boolean;
+  onRegenerateQuickActions?: (message: ChatMessage) => void | Promise<unknown>;
+  latestAssistantMessageId: string | null;
+  quickActionsPendingMessageId: string | null;
+  starterCardsMessageId: string | null;
+  annotatable: boolean;
+  wakeup?: ChatWakeup;
+  createdWakeups?: ChatWakeup[];
+  pinSource?: ChatMessagePinSource;
+}) {
+  const { t } = useT("chat");
+  const message = item.kind === "message" && item.message.message_kind !== "wakeup"
+    ? item.message
+    : undefined;
+  const pinContent = message
+    ? message.role === "assistant"
+      ? canonicalAnswerText(message, transformContent)
+      : message.content
+    : "";
+  const pin = usePinToRightPanel(pinSource && message ? {
+    workspaceId: pinSource.workspaceId,
+    sourceKey: `chat-msg:${message.id}`,
+    sourceKind: "chat-message",
+    content: pinContent,
+    attachments: message.attachments,
+    authorName: message.role === "assistant" ? pinSource.agentName : undefined,
+    sourceLabel: pinSource.sessionTitle || pinSource.agentName,
+    sourceRoute: pinSource.sourceRoute,
+  } : null);
+  const canPin = pin.enabled && Boolean(
+    pinContent.trim() || (message?.attachments?.length ?? 0) > 0,
+  );
+  const rowMenu = useRowMenu();
+  const [menuTarget, setMenuTarget] = useState<ExtractedPinTarget | null>(null);
+  const contextTargetRef = useRef<{
+    container: Element;
+    target: Element;
+  } | null>(null);
+
+  const copyWhole = () => {
+    void copyText(pinContent).then((ok) => {
+      if (ok) toast.success(t(($) => $.message_list.copied_toast));
+      else toast.error(t(($) => $.message_list.copy_failed_toast));
+    });
+  };
+  const wholePinAction = (): RowActionItem => ({
+    key: "pin-right",
+    icon: <Pin className="h-3.5 w-3.5" aria-hidden />,
+    label: t(($) => $.message_list.pin_to_right),
+    onSelect: () => { pin.pinWhole(); },
+  });
+  const targetPinAction = (target: ExtractedPinTarget, key = "pin-target"): RowActionItem => ({
+    key,
+    icon: <Pin className="h-3.5 w-3.5" aria-hidden />,
+    label: target.kind === "selection"
+      ? t(($) => $.message_list.pin_selection_to_right)
+      : target.kind === "code"
+        ? t(($) => $.message_list.pin_code_to_right)
+        : t(($) => $.message_list.pin_table_to_right),
+    onSelect: () => { pin.pinTarget(target); },
+  });
+  const baseActions: RowActionItem[] = canPin ? [wholePinAction()] : [];
+  if (pinContent.trim()) {
+    baseActions.push({
+      key: "copy",
+      icon: <Copy className="h-3.5 w-3.5" aria-hidden />,
+      label: t(($) => $.message_list.copy_action),
+      onSelect: copyWhole,
+    });
+  }
+  const baseGroups = baseActions.length > 0 ? [baseActions] : [];
+
+  const scopeRef = useContextMenuScope(() => {
+    if (!message || !canPin) return null;
+    const eventTarget = contextTargetRef.current;
+    const contentTarget = eventTarget
+      ? extractPinTarget({
+          container: eventTarget.container,
+          target: eventTarget.target,
+          sourceKey: `chat-msg:${message.id}`,
+        })
+      : null;
+    return {
+      label: t(($) => $.message_list.message_actions),
+      icon: <MessageSquare className="h-3.5 w-3.5" aria-hidden />,
+      groups: baseGroups,
+      contentActions: contentTarget && contentTarget.kind !== "selection"
+        ? [targetPinAction(contentTarget, "pin-content-target")]
+        : undefined,
+      selectionActions: (text) => [{
+        key: "pin-selection",
+        icon: <Pin className="h-3.5 w-3.5" aria-hidden />,
+        label: t(($) => $.message_list.pin_selection_to_right),
+        onSelect: () => { pin.pinSelection(text); },
+      }],
+    };
+  });
+
+  let pointGroups = baseGroups;
+  if (menuTarget && canPin) {
+    const targetActions: RowActionItem[] = [];
+    if (menuTarget.kind === "selection") {
+      targetActions.push({
+        key: "copy-selection",
+        icon: <Copy className="h-3.5 w-3.5" aria-hidden />,
+        label: t(($) => $.message_list.copy_selection),
+        onSelect: () => {
+          void copyText(menuTarget.plainText).then((ok) => {
+            if (ok) toast.success(t(($) => $.message_list.copied_toast));
+            else toast.error(t(($) => $.message_list.copy_failed_toast));
+          });
+        },
+      });
+    }
+    targetActions.push(targetPinAction(menuTarget));
+    targetActions.push({
+      ...wholePinAction(),
+      key: "pin-whole-target",
+      label: t(($) => $.message_list.pin_message_to_right),
+    });
+    pointGroups = [
+      targetActions,
+      ...(pinContent.trim() ? [[{
+        key: "copy-message",
+        icon: <Copy className="h-3.5 w-3.5" aria-hidden />,
+        label: t(($) => $.message_list.copy_action),
+        onSelect: copyWhole,
+      }]] : []),
+    ];
+  }
+
+  return (
+    <div
+      ref={scopeRef}
+      className={cn(CHAT_COLUMN, "py-2")}
+      data-mc="chat-message"
+      data-role={item.kind === "live" ? "assistant" : item.message.role}
+      {...(isLiveEnd ? { [LIVE_END_ROW_ATTR]: "" } : {})}
+      onContextMenu={(event) => {
+        contextTargetRef.current = null;
+        if (!message || !canPin || !shouldOpenRowMenu(event)) return;
+        const target = event.target;
+        if (!(target instanceof Element) || shouldDeferPinContextMenu(target)) return;
+        const extracted = extractPinTarget({
+          container: event.currentTarget,
+          target,
+          sourceKey: `chat-msg:${message.id}`,
+        });
+        contextTargetRef.current = { container: event.currentTarget, target };
+        if (isDesktopShell()) {
+          if (!shouldOpenRowMenu(event, { deferToContent: true })) return;
+          setMenuTarget(null);
+        } else {
+          setMenuTarget(extracted);
+        }
+        rowMenu.openAtPointer(event);
+      }}
+    >
+      <MessageBubble
+        item={item}
+        isPending={isPending}
+        transformContent={transformContent}
+        onQuickAction={onQuickAction}
+        quickActionsDisabled={quickActionsDisabled}
+        onRegenerateQuickActions={onRegenerateQuickActions}
+        latestAssistantMessageId={latestAssistantMessageId}
+        quickActionsPendingMessageId={quickActionsPendingMessageId}
+        starterCardsMessageId={starterCardsMessageId}
+        annotatable={annotatable}
+        wakeup={wakeup}
+        createdWakeups={createdWakeups}
+        onPinMessage={canPin ? pin.pinWhole : undefined}
+      />
+      <RowActionsPointMenu
+        menu={rowMenu.menu}
+        onOpenChange={(open) => {
+          if (!open) rowMenu.setMenu((current) => ({ ...current, open: false }));
+        }}
+        groups={pointGroups}
+      />
+    </div>
+  );
+}
+
 // memo: every streamed task:message re-renders ChatMessageList, and with it
 // every VISIBLE row via itemContent. Message objects are referentially
 // stable for unchanged messages and isPending is a boolean, so a shallow
@@ -556,6 +779,7 @@ const MessageBubble = memo(function MessageBubble({
   annotatable,
   wakeup,
   createdWakeups,
+  onPinMessage,
 }: {
   item: ChatRenderItem;
   isPending: boolean;
@@ -571,6 +795,7 @@ const MessageBubble = memo(function MessageBubble({
   wakeup?: ChatWakeup;
   /** Wakeups this row's turn created. */
   createdWakeups?: ChatWakeup[];
+  onPinMessage?: () => void;
 }) {
   // The live row and the persisted assistant row both land here under one key,
   // and both render <AssistantMessage> — same component type, same position —
@@ -640,6 +865,7 @@ const MessageBubble = memo(function MessageBubble({
         quickActionsPending={quickActionsPendingMessageId === message.id}
         showStarterCards={message.id === starterCardsMessageId}
         sourceId={annotatable && isAnnotatableChatMessage(message) ? message.id : undefined}
+        onPinMessage={onPinMessage}
       />
       {createdWakeups && <ChatWakeupCards wakeups={createdWakeups} />}
     </>
@@ -675,6 +901,7 @@ function AssistantMessage({
   quickActionsPending = false,
   showStarterCards = false,
   sourceId,
+  onPinMessage,
 }: {
   taskId: string | null;
   message?: ChatMessage;
@@ -689,6 +916,7 @@ function AssistantMessage({
   showStarterCards?: boolean;
   /** Annotation source id for the settled answer text. */
   sourceId?: string;
+  onPinMessage?: () => void;
 }) {
   const canFetchTaskMessages = isTaskMessageTaskId(taskId);
 
@@ -777,6 +1005,7 @@ function AssistantMessage({
             timeline={timeline}
             isPending={isPending}
             transformContent={transformContent}
+            onPinMessage={onPinMessage}
           />
           {onQuickAction && showStarterCards ? (
             // The opening's starter cards own this turn's suggestion strip
@@ -1000,20 +1229,26 @@ function MessageFooter({
   timeline,
   isPending,
   transformContent,
+  onPinMessage,
 }: {
   message: ChatMessage;
   timeline: ChatTimelineItem[];
   isPending: boolean;
   transformContent?: (content: string) => string;
+  onPinMessage?: () => void;
 }) {
   const locale = useLocale();
+  const { t } = useT("chat");
   // A no_response turn has nothing to copy, and its caption uses a neutral
   // "Finished in Xs" instead of "Replied in Xs" (MUL-4351).
   const isNoResponse = message.message_kind === "no_response";
   const copyContent = extractCopyText(message, timeline, transformContent);
   const showCopy = !isPending && !isNoResponse && copyContent.trim().length > 0;
+  const showPin = !isPending && !!onPinMessage && Boolean(
+    copyContent.trim() || (message.attachments?.length ?? 0) > 0,
+  );
   const timeLabel = formatMessageTime(message.created_at, locale);
-  if (message.elapsed_ms == null && !showCopy && !timeLabel) return null;
+  if (message.elapsed_ms == null && !showCopy && !showPin && !timeLabel) return null;
   return (
     <div className="flex items-center gap-1.5">
       {message.elapsed_ms != null ? (
@@ -1027,6 +1262,27 @@ function MessageFooter({
       ) : null}
       {showCopy && (
         <MessageCopyButton content={copyContent} />
+      )}
+      {showPin && (
+        <Tooltip>
+          <TooltipTrigger
+            render={
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-xs"
+                className="text-faint-foreground hover:text-foreground"
+                onClick={onPinMessage}
+                aria-label={t(($) => $.message_list.pin_to_right)}
+              />
+            }
+          >
+            <Pin aria-hidden="true" />
+          </TooltipTrigger>
+          <TooltipContent side="top">
+            {t(($) => $.message_list.pin_to_right)}
+          </TooltipContent>
+        </Tooltip>
       )}
     </div>
   );

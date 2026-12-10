@@ -1,8 +1,9 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, screen } from "@testing-library/react";
 import { forwardRef, type ReactNode } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { TimelineEntry } from "@multica/core/types";
+import { usePinnedPanelStore } from "@multica/core/pinned-panel";
 import { renderWithI18n } from "../../test/i18n";
 
 // Comment "more actions" menu layout, in four groups: respond (Reply, Add
@@ -47,7 +48,15 @@ vi.mock("../../editor", async () => ({
   useEditorUpload: () => ({ uploadWithToast: vi.fn(), upload: vi.fn(), uploading: false }),
   useFileDropZone: () => ({ isDragOver: false, dropZoneProps: {} }),
   FileDropOverlay: () => null,
-  ReadonlyContent: ({ content }: { content: string }) => <div>{content}</div>,
+  ReadonlyContent: ({ content }: { content: string }) => {
+    if (content === "render-code") {
+      return <pre><code className="language-ts">const answer = 42;</code></pre>;
+    }
+    if (content === "render-table") {
+      return <table><thead><tr><th>Name</th><th>Value</th></tr></thead><tbody><tr><td>Answer</td><td>42</td></tr></tbody></table>;
+    }
+    return <div>{content}</div>;
+  },
   Attachment: () => null,
   AttachmentDownloadProvider: ({ children }: { children: ReactNode }) => <>{children}</>,
   ContentEditor: forwardRef(function MockContentEditor() {
@@ -81,13 +90,16 @@ function comment(
 function renderThread(
   root: TimelineEntry,
   replies: TimelineEntry[],
-  { resolvable = true, canCreateSubIssue = true }: { resolvable?: boolean; canCreateSubIssue?: boolean } = {},
+  { resolvable = true, canCreateSubIssue = true, pinnable = false }: { resolvable?: boolean; canCreateSubIssue?: boolean; pinnable?: boolean } = {},
 ) {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return renderWithI18n(
     <QueryClientProvider client={qc}>
       <CommentCard
         issueId="issue-1"
+        pinWorkspaceId={pinnable ? "ws-1" : undefined}
+        pinIssueIdentifier={pinnable ? "LVIY-418" : undefined}
+        pinIssueRoute={pinnable ? "/acme/issues/LVIY-418" : undefined}
         entry={root}
         replies={replies}
         currentUserId="user-1"
@@ -272,5 +284,141 @@ describe("CommentCard — menus opened inside a comment", () => {
       "Add to reply",
       "Create sub-issue from selection",
     ]);
+  });
+});
+
+describe("CommentCard — right-panel pinning", () => {
+  beforeEach(() => {
+    usePinnedPanelStore.setState({
+      byWorkspace: {},
+      highlightedItemId: null,
+      highlightSeq: 0,
+    });
+  });
+
+  afterEach(() => {
+    window.getSelection()?.removeAllRanges();
+    delete (window as unknown as { desktopAPI?: unknown }).desktopAPI;
+  });
+
+  function pinnedItems() {
+    return usePinnedPanelStore.getState().byWorkspace["ws-1"]?.items ?? [];
+  }
+
+  function selectBody(text: HTMLElement) {
+    const range = document.createRange();
+    range.setStart(text.firstChild!, 0);
+    range.setEnd(text.firstChild!, 4);
+    const selection = window.getSelection()!;
+    selection.removeAllRanges();
+    selection.addRange(range);
+  }
+
+  it("adds whole-comment pinning to the dropdown and right-click menus", async () => {
+    renderThread(comment("root", null, agentAuthor), [], { pinnable: true });
+
+    fireEvent.click(screen.getByRole("button", { name: "Comment actions" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Pin to right" }));
+    expect(pinnedItems()).toHaveLength(1);
+    expect(pinnedItems()[0]).toMatchObject({
+      dedupeKey: "issue-comment:root:whole",
+      sourceKind: "issue-comment",
+      content: "body root",
+      authorName: "Ada",
+      sourceLabel: "LVIY-418",
+      sourceRoute: "/acme/issues/LVIY-418#comment-root",
+    });
+
+    fireEvent.contextMenu(screen.getByText("body root"));
+    expect(await screen.findByRole("menuitem", { name: "Pin to right" })).toBeInTheDocument();
+  });
+
+  it("puts copy, selection pinning, and whole-comment pinning first for selected text", async () => {
+    renderThread(comment("root", null), [], { pinnable: true });
+    const body = screen.getByText("body root");
+    selectBody(body);
+
+    fireEvent.contextMenu(body);
+    const menu = await screen.findByRole("menu");
+    const labels = Array.from(menu.querySelectorAll('[role="menuitem"]'), (item) => item.textContent?.trim());
+    expect(labels.slice(0, 3)).toEqual([
+      "Copy selected text",
+      "Pin selection to right",
+      "Pin entire comment to right",
+    ]);
+
+    fireEvent.click(screen.getByRole("menuitem", { name: "Pin selection to right" }));
+    expect(pinnedItems()[0]).toMatchObject({
+      sourceKind: "selection",
+      content: "body",
+      sourceLabel: "LVIY-418",
+    });
+  });
+
+  it("pins a code block from the Web context menu", async () => {
+    renderThread({ ...comment("root", null), content: "render-code" }, [], { pinnable: true });
+
+    fireEvent.contextMenu(screen.getByText("const answer = 42;"));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Pin code block to right" }));
+
+    expect(pinnedItems()[0]).toMatchObject({
+      sourceKind: "block",
+      blockKind: "code",
+      content: "```ts\nconst answer = 42;\n```",
+    });
+  });
+
+  it("pins a table as Markdown from the Web context menu", async () => {
+    renderThread({ ...comment("root", null), content: "render-table" }, [], { pinnable: true });
+
+    fireEvent.contextMenu(screen.getByText("Answer"));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Pin table to right" }));
+
+    expect(pinnedItems()[0]).toMatchObject({
+      sourceKind: "block",
+      blockKind: "table",
+      content: "| Name | Value |\n| --- | --- |\n| Answer | 42 |",
+    });
+  });
+
+  it("does not intercept link, image, or attachment context menus", () => {
+    const { container } = renderThread(comment("root", null), [], { pinnable: true });
+    const row = container.querySelector("[data-comment-block]")!;
+    const link = document.createElement("a");
+    link.href = "https://example.com";
+    const image = document.createElement("img");
+    image.alt = "diagram";
+    const attachment = document.createElement("div");
+    attachment.setAttribute("data-context-menu-content", "");
+    row.append(link, image, attachment);
+
+    for (const target of [link, image, attachment]) {
+      expect(fireEvent.contextMenu(target)).toBe(true);
+      expect(screen.queryByRole("menu")).toBeNull();
+    }
+  });
+
+  it("exposes selection and code-block actions to the desktop native menu", () => {
+    (window as unknown as { desktopAPI: unknown }).desktopAPI = { pickDirectory: vi.fn() };
+    renderThread({ ...comment("root", null), content: "render-code" }, [], { pinnable: true });
+    const code = screen.getByText("const answer = 42;");
+
+    expect(fireEvent.contextMenu(code)).toBe(true);
+    expect(screen.queryByRole("menu")).toBeNull();
+    const scope = findContextMenuScope(code);
+    expect(scope.contentActions.map((action) => action.label)).toEqual([
+      "Pin code block to right",
+    ]);
+    scope.contentActions[0]!.onSelect();
+    expect(pinnedItems()[0]).toMatchObject({ blockKind: "code" });
+
+    const selectionAction = scope.selectionActions("answer").find(
+      (action) => action.label === "Pin selection to right",
+    )!;
+    selectionAction.onSelect();
+    expect(pinnedItems()[0]).toMatchObject({
+      sourceKind: "selection",
+      content: "answer",
+    });
   });
 });

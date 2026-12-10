@@ -25,6 +25,7 @@ export function ChatWindowMessages({
   quickActionsPendingMessageId,
   onReady,
   annotations,
+  pinSource,
   children,
 }: {
   sessionId: string | null;
@@ -37,6 +38,7 @@ export function ChatWindowMessages({
   /** This area has something to show — the window can fade in around it. */
   onReady?: () => void;
   annotations?: ComponentProps<typeof ChatMessageList>["annotations"];
+  pinSource?: ComponentProps<typeof ChatMessageList>["pinSource"];
   children: ReactNode;
 }) {
   const isPresent = useIsPresent();
@@ -102,6 +104,7 @@ export function ChatWindowMessages({
           quickActionsPendingMessageId={quickActionsPendingMessageId}
           annotations={annotations}
           wakeups={wakeups}
+          pinSource={pinSource}
         />
       ) : children}
     </motion.div>
