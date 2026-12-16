@@ -36,7 +36,7 @@ func newFakeInboundStore() *fakeInboundStore {
 			ID:              instID,
 			WorkspaceID:     wsID,
 			AgentID:         tutuID,
-			ChannelType:     string(TypeWeTalk),
+			ChannelType:     string(typeWeTalk),
 			Status:          "active",
 			InstallerUserID: installerID,
 		},
@@ -99,6 +99,16 @@ func (f *fakeInboundStore) GetWeTalkDiscussionIssueBinding(_ context.Context, ar
 	return b, nil
 }
 
+func (f *fakeInboundStore) ListWeTalkDiscussionIDsByInstallation(_ context.Context, _ pgtype.UUID) ([]string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]string, 0, len(f.bindings))
+	for docID := range f.bindings {
+		out = append(out, docID)
+	}
+	return out, nil
+}
+
 func (f *fakeInboundStore) UpsertWeTalkDiscussionIssueBinding(_ context.Context, arg db.UpsertWeTalkDiscussionIssueBindingParams) (db.WetalkDiscussionIssueBinding, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -155,7 +165,7 @@ func (d *fakeIssueDispatcher) addIssue(issue db.Issue) {
 	d.issuesByID[util.UUIDToString(issue.ID)] = issue
 }
 
-func (d *fakeIssueDispatcher) FindIssueByNumber(_ context.Context, _ pgtype.UUID, number int32) (db.Issue, error) {
+func (d *fakeIssueDispatcher) FindIssueByNumber(_ context.Context, _, _ pgtype.UUID, number int32) (db.Issue, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	issue, ok := d.issuesByNumber[number]
@@ -165,7 +175,7 @@ func (d *fakeIssueDispatcher) FindIssueByNumber(_ context.Context, _ pgtype.UUID
 	return issue, nil
 }
 
-func (d *fakeIssueDispatcher) GetIssueInWorkspace(_ context.Context, issueID, _ pgtype.UUID) (db.Issue, error) {
+func (d *fakeIssueDispatcher) GetIssueInWorkspace(_ context.Context, issueID, _, _ pgtype.UUID) (db.Issue, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	issue, ok := d.issuesByID[util.UUIDToString(issueID)]
@@ -216,22 +226,22 @@ func (d *fakeIssueDispatcher) CreateIssueComment(_ context.Context, params Creat
 
 type fakeWhiteboardPusher struct {
 	mu     sync.Mutex
-	pushes []WhiteboardPushRequest
+	pushes []whiteboardPushRequest
 }
 
-func (p *fakeWhiteboardPusher) PushWhiteboardMessage(_ context.Context, req WhiteboardPushRequest) (WhiteboardPushResult, error) {
+func (p *fakeWhiteboardPusher) pushWhiteboardMessage(_ context.Context, req whiteboardPushRequest) (whiteboardPushResult, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.pushes = append(p.pushes, req)
-	return WhiteboardPushResult{
+	return whiteboardPushResult{
 		Started:   true,
 		MessageID: fmt.Sprintf("bot-msg-%d", len(p.pushes)),
 	}, nil
 }
 
-func testCreds() Credentials {
-	return Credentials{
-		InstallConfig: validInstallConfig(),
+func testCreds() credentials {
+	return credentials{
+		installConfig: validInstallConfig(),
 		APIKey:        "oden_ak_test",
 	}
 }
@@ -258,7 +268,7 @@ func TestInboundBindUnbindAndExplicitRouting(t *testing.T) {
 	creds := testCreds()
 
 	// 1. Bare "bind 543" binds the discussion without creating a comment.
-	if err := proc.handleMessage(context.Background(), store.installation.ID, creds, pusher, DiscussionMessage{
+	if err := proc.handleMessage(context.Background(), store.installation.ID, creds, pusher, discussionMessage{
 		DocID:      "doc-1",
 		MessageID:  "msg-bind",
 		AuthorVID:  "2199025088954",
@@ -279,7 +289,7 @@ func TestInboundBindUnbindAndExplicitRouting(t *testing.T) {
 	}
 
 	// 2. Follow-up message routes to bound issue 543 and mentions default agent (兔兔).
-	if err := proc.handleMessage(context.Background(), store.installation.ID, creds, pusher, DiscussionMessage{
+	if err := proc.handleMessage(context.Background(), store.installation.ID, creds, pusher, discussionMessage{
 		DocID:      "doc-1",
 		MessageID:  "msg-followup",
 		AuthorVID:  "2199025088954",
@@ -298,7 +308,7 @@ func TestInboundBindUnbindAndExplicitRouting(t *testing.T) {
 
 	// 3. Explicit LVIY-999 overrides bound issue without overwriting group binding,
 	//    and naming @安达 routes mention to 安达.
-	if err := proc.handleMessage(context.Background(), store.installation.ID, creds, pusher, DiscussionMessage{
+	if err := proc.handleMessage(context.Background(), store.installation.ID, creds, pusher, discussionMessage{
 		DocID:      "doc-1",
 		MessageID:  "msg-explicit",
 		AuthorVID:  "2199025088954",
@@ -319,7 +329,7 @@ func TestInboundBindUnbindAndExplicitRouting(t *testing.T) {
 	}
 
 	// 4. Unbind removes binding.
-	if err := proc.handleMessage(context.Background(), store.installation.ID, creds, pusher, DiscussionMessage{
+	if err := proc.handleMessage(context.Background(), store.installation.ID, creds, pusher, discussionMessage{
 		DocID:      "doc-1",
 		MessageID:  "msg-unbind",
 		AuthorVID:  "2199025088954",
@@ -341,7 +351,7 @@ func TestInboundAutoCreatesHiddenIssueAndDedups(t *testing.T) {
 	proc := NewInboundProcessor(store, disp, "https://multica.local", nil)
 	creds := testCreds()
 
-	msg := DiscussionMessage{
+	msg := discussionMessage{
 		DocID:      "doc-new",
 		MessageID:  "msg-dup-1",
 		AuthorVID:  "2199025088954",
@@ -367,7 +377,7 @@ func TestInboundAutoCreatesHiddenIssueAndDedups(t *testing.T) {
 	}
 
 	// Quote-replying to the bot's ack (bot-msg-1) without @mention still triggers and posts a comment.
-	if err := proc.handleMessage(context.Background(), store.installation.ID, creds, pusher, DiscussionMessage{
+	if err := proc.handleMessage(context.Background(), store.installation.ID, creds, pusher, discussionMessage{
 		DocID:      "doc-new",
 		MessageID:  "msg-quote-reply",
 		AuthorVID:  "2199025088954",
@@ -390,7 +400,7 @@ func TestInboundSecurityAllowlistBotLoopAndErrorRelease(t *testing.T) {
 	creds := testCreds()
 
 	// Unauthorized sender is silently dropped without polluting dedup or pushing ack.
-	if err := proc.handleMessage(context.Background(), store.installation.ID, creds, pusher, DiscussionMessage{
+	if err := proc.handleMessage(context.Background(), store.installation.ID, creds, pusher, discussionMessage{
 		DocID:     "doc-1",
 		MessageID: "msg-intruder",
 		AuthorVID: "9999999999999",
@@ -407,7 +417,7 @@ func TestInboundSecurityAllowlistBotLoopAndErrorRelease(t *testing.T) {
 	// Bot self-message (even if somehow allowlisted) is ignored to prevent loops.
 	credsAllowBot := creds
 	credsAllowBot.AllowedSenderVIDs = append(credsAllowBot.AllowedSenderVIDs, creds.AppID)
-	if err := proc.handleMessage(context.Background(), store.installation.ID, credsAllowBot, pusher, DiscussionMessage{
+	if err := proc.handleMessage(context.Background(), store.installation.ID, credsAllowBot, pusher, discussionMessage{
 		DocID:     "doc-1",
 		MessageID: "msg-self",
 		AuthorVID: creds.AppID,
@@ -423,7 +433,7 @@ func TestInboundSecurityAllowlistBotLoopAndErrorRelease(t *testing.T) {
 
 	// Transient dispatch failure releases dedup claim so a subsequent retry succeeds.
 	disp.failNextCreate = errors.New("db hiccup")
-	retryMsg := DiscussionMessage{
+	retryMsg := discussionMessage{
 		DocID:     "doc-retry",
 		MessageID: "msg-retry",
 		AuthorVID: "2199025088954",
@@ -463,5 +473,55 @@ func TestParseBindCommand(t *testing.T) {
 			t.Errorf("parseBindCommand(%q) = (%d, %q, %v), want (%d, %q, %v)",
 				tc.in, num, msg, ok, tc.wantNum, tc.wantMsg, tc.wantOK)
 		}
+	}
+}
+
+func TestContainsBotNameMentionBoundariesAndPrefixCollision(t *testing.T) {
+	cases := []struct {
+		content string
+		name    string
+		want    bool
+	}{
+		{"@丑橘 帮忙看下", "丑橘", true},
+		{"请 @丑橘 处理", "丑橘", true},
+		{"请@丑橘 处理", "丑橘", true},
+		{"@丑橘子 先别动，请 @丑橘 帮忙", "丑橘", true},
+		{"@安达利亚 看下，请 @安达 处理", "安达", true},
+		{"@安达利亚 看下", "安达", false},
+		{"test@丑橘 帮忙", "丑橘", false},
+		{"user.name@bot check", "bot", false},
+		{"@bot.com is a domain", "bot", false},
+		{"联系 @bot：处理一下", "bot", true},
+		{"（@安达）", "安达", true},
+	}
+	for _, tc := range cases {
+		if got := containsBotNameMention(tc.content, tc.name); got != tc.want {
+			t.Errorf("containsBotNameMention(%q, %q) = %v, want %v", tc.content, tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestInboundArchivedDefaultAgentRejectedCleanly(t *testing.T) {
+	store := newFakeInboundStore()
+	store.agents = []db.Agent{store.agents[1]}
+	disp := newFakeIssueDispatcher()
+	pusher := &fakeWhiteboardPusher{}
+	proc := NewInboundProcessor(store, disp, "https://multica.local", nil)
+	creds := testCreds()
+
+	if err := proc.handleMessage(context.Background(), store.installation.ID, creds, pusher, discussionMessage{
+		DocID:     "doc-archived",
+		MessageID: "msg-archived-1",
+		AuthorVID: "2199025088954",
+		Content:   "@丑橘 帮我查下日志",
+		Mentions:  []string{creds.AppID},
+	}); err != nil {
+		t.Fatalf("handleMessage: %v", err)
+	}
+	if len(disp.createdHidden) != 0 {
+		t.Fatalf("archived default agent should not create issue, got %d", len(disp.createdHidden))
+	}
+	if len(pusher.pushes) != 1 || !strings.Contains(pusher.pushes[0].Content, "已归档") {
+		t.Fatalf("expected archived agent ack, got %+v", pusher.pushes)
 	}
 }

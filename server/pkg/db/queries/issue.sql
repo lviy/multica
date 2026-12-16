@@ -512,6 +512,9 @@ cleared_description_collab_state AS (
 ),
 cleared_description_revisions AS (
     DELETE FROM issue_description_revision WHERE issue_id IN (SELECT target.id FROM target)
+),
+cleared_wetalk_discussion_issue_bindings AS (
+    DELETE FROM wetalk_discussion_issue_binding WHERE issue_id IN (SELECT target.id FROM target)
 )
 DELETE FROM issue WHERE issue.id IN (SELECT target.id FROM target);
 

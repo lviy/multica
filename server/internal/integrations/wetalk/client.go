@@ -11,55 +11,59 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync/atomic"
+	"time"
 )
 
 const (
-	maxSSELineSize      = 1 << 20
-	maxResponseBodySize = 8 << 20
-	maxStreamErrorSize  = 64 << 10
+	maxSSELineSize           = 1 << 20
+	maxResponseBodySize      = 8 << 20
+	maxStreamErrorSize       = 64 << 10
+	defaultStreamIdleTimeout = 90 * time.Second
 )
 
-// ErrAuthRejected marks an authoritative credential or subscription rejection.
-// In particular, WeTalk can return HTTP 200 with a JSON error instead of an SSE
-// stream; callers must not retry that response in a reconnect loop.
-var ErrAuthRejected = errors.New("wetalk: authentication or subscription rejected")
+// errAuthRejected marks an authoritative credential rejection (e.g. HTTP 401
+// or HTTP 200 with a JSON 401 error instead of an SSE stream). Callers must
+// not retry that response in a reconnect loop.
+var errAuthRejected = errors.New("wetalk: authentication rejected")
 
-// Client calls WeTalk's authenticated HTTP and SSE APIs.
-type Client struct {
-	serverURL  string
-	apiKey     string
-	httpClient *http.Client
+// errTargetForbidden marks a single-target authorization rejection (HTTP 403
+// or HTTP 200 JSON code 403) so a multi-target installation can isolate one
+// forbidden project/docId without tearing down healthy sibling streams.
+var errTargetForbidden = errors.New("wetalk: subscription target forbidden")
+
+// client calls WeTalk's authenticated HTTP and SSE APIs.
+type client struct {
+	serverURL         string
+	apiKey            string
+	httpClient        *http.Client
+	streamIdleTimeout time.Duration
 }
 
-// NewClient constructs a WeTalk client. A nil httpClient uses
-// http.DefaultClient; tests inject the httptest server's client.
-func NewClient(serverURL, apiKey string, httpClient *http.Client) *Client {
+func newClient(serverURL, apiKey string, httpClient *http.Client) *client {
 	if httpClient == nil {
 		httpClient = http.DefaultClient
 	}
-	return &Client{
-		serverURL:  strings.TrimRight(strings.TrimSpace(serverURL), "/"),
-		apiKey:     strings.TrimSpace(apiKey),
-		httpClient: httpClient,
+	return &client{
+		serverURL:         strings.TrimRight(strings.TrimSpace(serverURL), "/"),
+		apiKey:            strings.TrimSpace(apiKey),
+		httpClient:        httpClient,
+		streamIdleTimeout: defaultStreamIdleTimeout,
 	}
 }
 
-// SessionInfo identifies the user authenticated by the API key.
-type SessionInfo struct {
+type sessionInfo struct {
 	ID      string `json:"id"`
 	EngName string `json:"engName"`
 	Name    string `json:"name"`
 }
 
-// SubscribeTarget selects either one project or an explicit set of discussion
-// documents. DocIDs follows WeTalk's 50-document subscription limit.
-type SubscribeTarget struct {
+type subscribeTarget struct {
 	ProjectID string
 	DocIDs    []string
 }
 
-// DiscussionMessage is the common message shape used by SSE and catch-up reads.
-type DiscussionMessage struct {
+type discussionMessage struct {
 	DocID            string   `json:"docId"`
 	MessageID        string   `json:"messageId"`
 	AuthorVID        string   `json:"authorVid"`
@@ -72,73 +76,73 @@ type DiscussionMessage struct {
 	Timestamp        int64    `json:"timestamp"`
 }
 
-// SSEEvent is an event-stream envelope. Message events populate the embedded
-// DiscussionMessage; mutation and doc_edit events retain their kind and common
-// document/timestamp fields.
-type SSEEvent struct {
+type sseEvent struct {
 	Kind string `json:"kind"`
-	DiscussionMessage
+	discussionMessage
 }
 
-// WhiteboardPushRequest asks a whiteboard bot to post final content to a group.
-type WhiteboardPushRequest struct {
+type whiteboardPushRequest struct {
 	AgentVID string   `json:"agentVid"`
 	DocID    string   `json:"docId"`
 	Content  string   `json:"content"`
 	Mentions []string `json:"mentions,omitempty"`
 }
 
-// WhiteboardPushResult reports whether WeTalk started the push and its message.
-type WhiteboardPushResult struct {
+type whiteboardPushResult struct {
 	Started   bool   `json:"started"`
 	MessageID string `json:"messageId"`
 }
 
-// ValidateSession verifies the API key and returns its current user.
-func (c *Client) ValidateSession(ctx context.Context) (SessionInfo, error) {
+func (c *client) validateSession(ctx context.Context) (sessionInfo, error) {
 	req, err := c.newRequest(ctx, http.MethodGet, "/api/auth/session", nil, nil)
 	if err != nil {
-		return SessionInfo{}, err
+		return sessionInfo{}, err
 	}
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return SessionInfo{}, fmt.Errorf("wetalk: validate session: %w", err)
+		return sessionInfo{}, fmt.Errorf("wetalk: validate session: %w", err)
 	}
 	body, err := readResponse(resp)
 	if err != nil {
-		return SessionInfo{}, fmt.Errorf("wetalk: validate session: %w", err)
+		return sessionInfo{}, fmt.Errorf("wetalk: validate session: %w", err)
 	}
 	var payload struct {
-		SessionInfo
+		sessionInfo
 		VID     string       `json:"vid"`
-		User    *SessionInfo `json:"user"`
+		User    *sessionInfo `json:"user"`
 		Code    int          `json:"code"`
 		Message string       `json:"message"`
 	}
 	if err := json.Unmarshal(body, &payload); err != nil {
-		return SessionInfo{}, fmt.Errorf("wetalk: decode session response: %w", err)
+		return sessionInfo{}, fmt.Errorf("wetalk: decode session response: %w", err)
 	}
 	if err := apiResponseError(payload.Code, payload.Message); err != nil {
-		return SessionInfo{}, err
+		return sessionInfo{}, err
 	}
-	info := payload.SessionInfo
+	info := payload.sessionInfo
 	if payload.User != nil {
 		info = *payload.User
 	}
 	if info.ID == "" {
-		info.ID = firstNonEmpty(payload.VID, payload.SessionInfo.ID)
+		info.ID = firstNonEmpty(payload.VID, payload.sessionInfo.ID)
 	}
 	if info.ID == "" && info.EngName == "" && info.Name == "" {
-		return SessionInfo{}, errors.New("wetalk: session response has no current user")
+		return sessionInfo{}, errors.New("wetalk: session response has no current user")
 	}
 	return info, nil
 }
 
-// SubscribeEvents streams events until the server closes the stream, ctx is
-// cancelled, or onEvent returns an error. Context cancellation is a graceful
-// shutdown and returns nil. Heartbeat comments and subscribed control frames
-// are consumed without invoking onEvent.
-func (c *Client) SubscribeEvents(ctx context.Context, target SubscribeTarget, onEvent func(SSEEvent) error) error {
+// subscribeEvents streams events until the server closes the stream, ctx is
+// cancelled, the read-idle watchdog expires, or onEvent returns an error.
+// Context cancellation is a graceful shutdown and returns nil. Heartbeat
+// comments reset the idle watchdog without invoking onEvent. When a
+// "subscribed" control frame arrives, onSubscribed (if non-nil) is invoked.
+func (c *client) subscribeEvents(
+	ctx context.Context,
+	target subscribeTarget,
+	onSubscribed func(),
+	onEvent func(sseEvent) error,
+) error {
 	if onEvent == nil {
 		return errors.New("wetalk: onEvent is required")
 	}
@@ -146,24 +150,50 @@ func (c *Client) SubscribeEvents(ctx context.Context, target SubscribeTarget, on
 	if err != nil {
 		return err
 	}
-	req, err := c.newRequest(ctx, http.MethodGet, "/api/disc-events/subscribe", query, nil)
+
+	reqCtx, reqCancel := context.WithCancel(ctx)
+	defer reqCancel()
+
+	var idleTriggered atomic.Bool
+	var idleTimer *time.Timer
+	if c.streamIdleTimeout > 0 {
+		idleTimer = time.AfterFunc(c.streamIdleTimeout, func() {
+			idleTriggered.Store(true)
+			reqCancel()
+		})
+		defer idleTimer.Stop()
+	}
+	resetIdle := func() {
+		if idleTimer != nil {
+			idleTimer.Reset(c.streamIdleTimeout)
+		}
+	}
+
+	req, err := c.newRequest(reqCtx, http.MethodGet, "/api/disc-events/subscribe", query, nil)
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Accept", "text/event-stream")
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
+		if idleTriggered.Load() && ctx.Err() == nil {
+			return fmt.Errorf("wetalk: SSE stream idle timeout after %s", c.streamIdleTimeout)
+		}
 		if ctx.Err() != nil {
 			return nil
 		}
 		return fmt.Errorf("wetalk: subscribe events: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
+	resetIdle()
 
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxStreamErrorSize))
-		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-			return fmt.Errorf("%w: HTTP %d", ErrAuthRejected, resp.StatusCode)
+		if resp.StatusCode == http.StatusUnauthorized {
+			return fmt.Errorf("%w: HTTP 401", errAuthRejected)
+		}
+		if resp.StatusCode == http.StatusForbidden {
+			return fmt.Errorf("%w: HTTP 403", errTargetForbidden)
 		}
 		return fmt.Errorf("wetalk: subscribe events: HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
@@ -171,10 +201,16 @@ func (c *Client) SubscribeEvents(ctx context.Context, target SubscribeTarget, on
 	if !strings.Contains(strings.ToLower(contentType), "text/event-stream") {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxStreamErrorSize))
 		detail := strings.TrimSpace(string(body))
-		if detail == "" {
-			return fmt.Errorf("%w: HTTP %d returned Content-Type %q", ErrAuthRejected, resp.StatusCode, contentType)
+		var errBody struct {
+			Code int `json:"code"`
 		}
-		return fmt.Errorf("%w: HTTP %d returned Content-Type %q: %s", ErrAuthRejected, resp.StatusCode, contentType, detail)
+		if json.Unmarshal(body, &errBody) == nil && errBody.Code == http.StatusForbidden {
+			return fmt.Errorf("%w: HTTP %d returned code=403: %s", errTargetForbidden, resp.StatusCode, detail)
+		}
+		if detail == "" {
+			return fmt.Errorf("%w: HTTP %d returned Content-Type %q", errAuthRejected, resp.StatusCode, contentType)
+		}
+		return fmt.Errorf("%w: HTTP %d returned Content-Type %q: %s", errAuthRejected, resp.StatusCode, contentType, detail)
 	}
 
 	scanner := bufio.NewScanner(resp.Body)
@@ -182,7 +218,13 @@ func (c *Client) SubscribeEvents(ctx context.Context, target SubscribeTarget, on
 	eventName := ""
 	var dataLines []string
 	dispatch := func() error {
-		if len(dataLines) == 0 || eventName == "subscribed" {
+		if eventName == "subscribed" {
+			if onSubscribed != nil {
+				onSubscribed()
+			}
+			return nil
+		}
+		if len(dataLines) == 0 {
 			return nil
 		}
 		rawData := []byte(strings.Join(dataLines, "\n"))
@@ -199,9 +241,9 @@ func (c *Client) SubscribeEvents(ctx context.Context, target SubscribeTarget, on
 		if !active {
 			return nil
 		}
-		event := SSEEvent{
+		event := sseEvent{
 			Kind:              envelope.Kind,
-			DiscussionMessage: msg,
+			discussionMessage: msg,
 		}
 		if event.Kind == "" {
 			event.Kind = eventName
@@ -213,6 +255,7 @@ func (c *Client) SubscribeEvents(ctx context.Context, target SubscribeTarget, on
 	}
 
 	for scanner.Scan() {
+		resetIdle()
 		line := scanner.Text()
 		if line == "" {
 			if err := dispatch(); err != nil {
@@ -237,6 +280,9 @@ func (c *Client) SubscribeEvents(ctx context.Context, target SubscribeTarget, on
 			dataLines = append(dataLines, value)
 		}
 	}
+	if idleTriggered.Load() && ctx.Err() == nil {
+		return fmt.Errorf("wetalk: SSE stream idle timeout after %s", c.streamIdleTimeout)
+	}
 	if err := scanner.Err(); err != nil {
 		if ctx.Err() != nil {
 			return nil
@@ -246,9 +292,7 @@ func (c *Client) SubscribeEvents(ctx context.Context, target SubscribeTarget, on
 	return nil
 }
 
-// FetchMessagesSince retrieves discussion messages at or after sinceMs for
-// reconnect catch-up.
-func (c *Client) FetchMessagesSince(ctx context.Context, docID string, sinceMs int64) ([]DiscussionMessage, error) {
+func (c *client) fetchMessagesSince(ctx context.Context, docID string, sinceMs int64) ([]discussionMessage, error) {
 	query := url.Values{"since": {fmt.Sprintf("%d", sinceMs)}}
 	path := "/api/documents/" + url.PathEscape(strings.TrimSpace(docID)) + "/messages"
 	req, err := c.newRequest(ctx, http.MethodGet, path, query, nil)
@@ -281,8 +325,8 @@ func (c *Client) FetchMessagesSince(ctx context.Context, docID string, sinceMs i
 	return decodeDiscussionMessages(payload.Messages, strings.TrimSpace(docID))
 }
 
-func decodeDiscussionMessages(raws []json.RawMessage, fallbackDocID string) ([]DiscussionMessage, error) {
-	out := make([]DiscussionMessage, 0, len(raws))
+func decodeDiscussionMessages(raws []json.RawMessage, fallbackDocID string) ([]discussionMessage, error) {
+	out := make([]discussionMessage, 0, len(raws))
 	for _, raw := range raws {
 		msg, active, err := decodeDiscussionMessage(raw, fallbackDocID, true)
 		if err != nil {
@@ -299,7 +343,7 @@ func decodeDiscussionMessages(raws []json.RawMessage, fallbackDocID string) ([]D
 // /api/documents/{id}/messages history items (which may use id/authorId/kind
 // and object-encoded mentions/replyTo). Deleted or recalled items return
 // active=false.
-func decodeDiscussionMessage(raw json.RawMessage, fallbackDocID string, allowKindFallback bool) (DiscussionMessage, bool, error) {
+func decodeDiscussionMessage(raw json.RawMessage, fallbackDocID string, allowKindFallback bool) (discussionMessage, bool, error) {
 	var wire struct {
 		DocID            string            `json:"docId"`
 		MessageID        string            `json:"messageId"`
@@ -320,10 +364,10 @@ func decodeDiscussionMessage(raw json.RawMessage, fallbackDocID string, allowKin
 		IsRecalled       bool              `json:"isRecalled"`
 	}
 	if err := json.Unmarshal(raw, &wire); err != nil {
-		return DiscussionMessage{}, false, err
+		return discussionMessage{}, false, err
 	}
 	if wire.Deleted || wire.IsDeleted || wire.Recalled || wire.IsRecalled {
-		return DiscussionMessage{}, false, nil
+		return discussionMessage{}, false, nil
 	}
 
 	var mentions []string
@@ -380,7 +424,7 @@ func decodeDiscussionMessage(raw json.RawMessage, fallbackDocID string, allowKin
 		msgKind = strings.TrimSpace(wire.Kind)
 	}
 
-	return DiscussionMessage{
+	return discussionMessage{
 		DocID:            firstNonEmpty(wire.DocID, fallbackDocID),
 		MessageID:        firstNonEmpty(wire.MessageID, wire.ID),
 		AuthorVID:        firstNonEmpty(wire.AuthorVID, wire.AuthorID),
@@ -403,38 +447,36 @@ func firstNonEmpty(values ...string) string {
 	return ""
 }
 
-// PushWhiteboardMessage posts bot content and validates that WeTalk accepted
-// and started the push.
-func (c *Client) PushWhiteboardMessage(ctx context.Context, push WhiteboardPushRequest) (WhiteboardPushResult, error) {
+func (c *client) pushWhiteboardMessage(ctx context.Context, push whiteboardPushRequest) (whiteboardPushResult, error) {
 	requestBody, err := json.Marshal(push)
 	if err != nil {
-		return WhiteboardPushResult{}, fmt.Errorf("wetalk: encode whiteboard push: %w", err)
+		return whiteboardPushResult{}, fmt.Errorf("wetalk: encode whiteboard push: %w", err)
 	}
 	req, err := c.newRequest(ctx, http.MethodPost, "/api/knot-agents/whiteboard-push", nil, bytes.NewReader(requestBody))
 	if err != nil {
-		return WhiteboardPushResult{}, err
+		return whiteboardPushResult{}, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return WhiteboardPushResult{}, fmt.Errorf("wetalk: push whiteboard message: %w", err)
+		return whiteboardPushResult{}, fmt.Errorf("wetalk: push whiteboard message: %w", err)
 	}
 	body, err := readResponse(resp)
 	if err != nil {
-		return WhiteboardPushResult{}, fmt.Errorf("wetalk: push whiteboard message: %w", err)
+		return whiteboardPushResult{}, fmt.Errorf("wetalk: push whiteboard message: %w", err)
 	}
 	var payload struct {
-		WhiteboardPushResult
+		whiteboardPushResult
 		Code    int    `json:"code"`
 		Message string `json:"message"`
 	}
 	if err := json.Unmarshal(body, &payload); err != nil {
-		return WhiteboardPushResult{}, fmt.Errorf("wetalk: decode whiteboard push response: %w", err)
+		return whiteboardPushResult{}, fmt.Errorf("wetalk: decode whiteboard push response: %w", err)
 	}
 	if err := apiResponseError(payload.Code, payload.Message); err != nil {
-		return WhiteboardPushResult{}, err
+		return whiteboardPushResult{}, err
 	}
-	result := payload.WhiteboardPushResult
+	result := payload.whiteboardPushResult
 	if !result.Started {
 		return result, errors.New("wetalk: whiteboard push was not started")
 	}
@@ -444,7 +486,7 @@ func (c *Client) PushWhiteboardMessage(ctx context.Context, push WhiteboardPushR
 	return result, nil
 }
 
-func (c *Client) newRequest(ctx context.Context, method, path string, query url.Values, body io.Reader) (*http.Request, error) {
+func (c *client) newRequest(ctx context.Context, method, path string, query url.Values, body io.Reader) (*http.Request, error) {
 	endpoint := c.serverURL + path
 	if len(query) > 0 {
 		endpoint += "?" + query.Encode()
@@ -458,7 +500,7 @@ func (c *Client) newRequest(ctx context.Context, method, path string, query url.
 	return req, nil
 }
 
-func subscriptionQuery(target SubscribeTarget) (url.Values, error) {
+func subscriptionQuery(target subscribeTarget) (url.Values, error) {
 	projectID := strings.TrimSpace(target.ProjectID)
 	docIDs := normalizeIDs(target.DocIDs)
 	if projectID != "" && len(docIDs) > 0 {
@@ -490,7 +532,7 @@ func readResponse(resp *http.Response) ([]byte, error) {
 		return nil, errors.New("response exceeds 8 MiB")
 	}
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-		return nil, fmt.Errorf("%w: HTTP %d", ErrAuthRejected, resp.StatusCode)
+		return nil, fmt.Errorf("%w: HTTP %d", errAuthRejected, resp.StatusCode)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("unexpected HTTP status %d", resp.StatusCode)
@@ -500,7 +542,7 @@ func readResponse(resp *http.Response) ([]byte, error) {
 
 func apiResponseError(code int, message string) error {
 	if code == http.StatusUnauthorized || code == http.StatusForbidden {
-		return fmt.Errorf("%w: code=%d", ErrAuthRejected, code)
+		return fmt.Errorf("%w: code=%d", errAuthRejected, code)
 	}
 	if code >= 400 {
 		if message != "" {

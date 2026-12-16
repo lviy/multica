@@ -17,7 +17,10 @@
 -- active subscription actually changed. Publishing unconditionally made the
 -- frontend insert a subscriber the DB had refused to write.
 INSERT INTO issue_subscriber (issue_id, user_type, user_id, reason)
-VALUES ($1, $2, $3, $4)
+SELECT i.id, sqlc.arg(user_type)::text, sqlc.arg(user_id)::uuid, sqlc.arg(reason)::text
+FROM issue i
+WHERE i.id = sqlc.arg(issue_id)::uuid
+  AND (sqlc.arg(user_type)::text <> 'member' OR i.origin_type IS DISTINCT FROM 'wetalk_chat')
 ON CONFLICT (issue_id, user_type, user_id) DO UPDATE
 SET reason = EXCLUDED.reason
 WHERE issue_subscriber.unsubscribed_at IS NULL

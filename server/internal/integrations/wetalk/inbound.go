@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
@@ -23,6 +24,11 @@ import (
 // OriginWeTalkChat marks hidden backing issues auto-created by the WeTalk
 // channel adapter so board listings and member inboxes omit them by default.
 const OriginWeTalkChat = "wetalk_chat"
+
+// ErrAccessDenied signals that the installation's acting member is no longer
+// an active non-restricted workspace member or lacks visibility to the target
+// issue's project.
+var ErrAccessDenied = errors.New("wetalk: installer lacks workspace or project access")
 
 const (
 	ackTimeout          = 10 * time.Second
@@ -51,21 +57,22 @@ type CreateIssueCommentParams struct {
 
 // IssueDispatcher abstracts Multica issue lookup, creation, and comment posting
 // so integrations/wetalk stays decoupled from HTTP handlers while reusing the
-// exact same CreateComment / IssueService.Create business logic.
+// exact same CreateComment / IssueService.Create business logic and access checks.
 type IssueDispatcher interface {
-	FindIssueByNumber(ctx context.Context, workspaceID pgtype.UUID, number int32) (db.Issue, error)
-	GetIssueInWorkspace(ctx context.Context, issueID, workspaceID pgtype.UUID) (db.Issue, error)
+	FindIssueByNumber(ctx context.Context, workspaceID, actorUserID pgtype.UUID, number int32) (db.Issue, error)
+	GetIssueInWorkspace(ctx context.Context, issueID, workspaceID, actorUserID pgtype.UUID) (db.Issue, error)
 	CreateHiddenWeTalkIssue(ctx context.Context, params CreateHiddenIssueParams) (db.Issue, error)
 	CreateIssueComment(ctx context.Context, params CreateIssueCommentParams) (db.Comment, error)
 }
 
-// InboundStore is the narrow DB surface InboundProcessor requires; *db.Queries
+// inboundStore is the narrow DB surface InboundProcessor requires; *db.Queries
 // satisfies it directly.
-type InboundStore interface {
+type inboundStore interface {
 	ClaimChannelInboundDedup(ctx context.Context, arg db.ClaimChannelInboundDedupParams) (db.ChannelInboundMessageDedup, error)
 	MarkChannelInboundDedupProcessed(ctx context.Context, arg db.MarkChannelInboundDedupProcessedParams) (int64, error)
 	ReleaseChannelInboundDedup(ctx context.Context, arg db.ReleaseChannelInboundDedupParams) (int64, error)
 	GetWeTalkDiscussionIssueBinding(ctx context.Context, arg db.GetWeTalkDiscussionIssueBindingParams) (db.WetalkDiscussionIssueBinding, error)
+	ListWeTalkDiscussionIDsByInstallation(ctx context.Context, installationID pgtype.UUID) ([]string, error)
 	UpsertWeTalkDiscussionIssueBinding(ctx context.Context, arg db.UpsertWeTalkDiscussionIssueBindingParams) (db.WetalkDiscussionIssueBinding, error)
 	DeleteWeTalkDiscussionIssueBinding(ctx context.Context, arg db.DeleteWeTalkDiscussionIssueBindingParams) error
 	GetChannelInstallation(ctx context.Context, arg db.GetChannelInstallationParams) (db.ChannelInstallation, error)
@@ -75,14 +82,14 @@ type InboundStore interface {
 
 // whiteboardPusher sends bot replies back into a WeTalk discussion.
 type whiteboardPusher interface {
-	PushWhiteboardMessage(ctx context.Context, push WhiteboardPushRequest) (WhiteboardPushResult, error)
+	pushWhiteboardMessage(ctx context.Context, push whiteboardPushRequest) (whiteboardPushResult, error)
 }
 
 // InboundProcessor handles WeTalk discussion messages: bot/self filtering,
 // trigger detection, sender allowlist enforcement, persistent messageId dedup,
 // bind/unbind/explicit/auto-hidden-issue routing, and immediate ack push.
 type InboundProcessor struct {
-	store      InboundStore
+	store      inboundStore
 	dispatcher IssueDispatcher
 	appURL     string
 	logger     *slog.Logger
@@ -92,7 +99,7 @@ type InboundProcessor struct {
 }
 
 // NewInboundProcessor builds an InboundProcessor.
-func NewInboundProcessor(store InboundStore, dispatcher IssueDispatcher, appURL string, logger *slog.Logger) *InboundProcessor {
+func NewInboundProcessor(store inboundStore, dispatcher IssueDispatcher, appURL string, logger *slog.Logger) *InboundProcessor {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -103,6 +110,16 @@ func NewInboundProcessor(store InboundStore, dispatcher IssueDispatcher, appURL 
 		logger:     logger,
 		botMsgIDs:  make(map[string]*recentMessageSet),
 	}
+}
+
+func (p *InboundProcessor) listBoundDiscussions(ctx context.Context, installationID pgtype.UUID) []string {
+	ids, err := p.store.ListWeTalkDiscussionIDsByInstallation(ctx, installationID)
+	if err != nil {
+		p.logger.WarnContext(ctx, "wetalk: list bound discussions for catch-up seeding failed",
+			"installation_id", util.UUIDToString(installationID), "error", err)
+		return nil
+	}
+	return ids
 }
 
 // RecordBotMessage remembers a messageId pushed by the bot on an installation
@@ -140,14 +157,15 @@ func (p *InboundProcessor) isKnownBotMessage(installationID pgtype.UUID, message
 }
 
 // handleMessage processes one inbound WeTalk discussion message. Product drops
-// (not addressed to bot, unauthorized sender, duplicate message) return nil;
-// transient infrastructure errors release the dedup claim and return an error.
+// (not addressed to bot, unauthorized sender, duplicate message, access denied)
+// return nil; transient infrastructure errors release the dedup claim and
+// return an error.
 func (p *InboundProcessor) handleMessage(
 	ctx context.Context,
 	installationID pgtype.UUID,
-	creds Credentials,
+	creds credentials,
 	pusher whiteboardPusher,
-	msg DiscussionMessage,
+	msg discussionMessage,
 ) error {
 	msg.DocID = strings.TrimSpace(msg.DocID)
 	msg.MessageID = strings.TrimSpace(msg.MessageID)
@@ -167,7 +185,7 @@ func (p *InboundProcessor) handleMessage(
 	}
 
 	// Strict fail-closed sender allowlist.
-	if !creds.IsSenderAllowed(msg.AuthorVID) {
+	if !creds.isSenderAllowed(msg.AuthorVID) {
 		p.logger.DebugContext(ctx, "wetalk: dropped message from non-allowlisted sender",
 			"installation_id", util.UUIDToString(installationID),
 			"doc_id", msg.DocID,
@@ -223,7 +241,7 @@ func (p *InboundProcessor) handleMessage(
 
 	inst, err := p.store.GetChannelInstallation(ctx, db.GetChannelInstallationParams{
 		ID:          installationID,
-		ChannelType: string(TypeWeTalk),
+		ChannelType: string(typeWeTalk),
 	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -263,8 +281,13 @@ func (p *InboundProcessor) handleMessage(
 
 	// 2. Handle bind command: "bind 123", "/bind 123", "bind LVIY-123", optionally followed by a prompt.
 	if bindNum, trailingPrompt, isBind := parseBindCommand(cleaned, ws.IssuePrefix); isBind {
-		issue, err := p.dispatcher.FindIssueByNumber(ctx, inst.WorkspaceID, bindNum)
+		issue, err := p.dispatcher.FindIssueByNumber(ctx, inst.WorkspaceID, inst.InstallerUserID, bindNum)
 		if err != nil {
+			if errors.Is(err, ErrAccessDenied) {
+				markProcessed()
+				p.pushAck(ctx, installationID, creds, pusher, msg.DocID, "当前机器人安装人已无该工作区访问权限，请重新绑定。")
+				return nil
+			}
 			if errors.Is(err, pgx.ErrNoRows) {
 				markProcessed()
 				p.pushAck(ctx, installationID, creds, pusher, msg.DocID,
@@ -284,7 +307,7 @@ func (p *InboundProcessor) handleMessage(
 			markProcessed()
 			ack := fmt.Sprintf("已将本群绑定到 %s（%s）",
 				formatIssueIdentifier(ws.IssuePrefix, issue.Number), issue.Title)
-			if link := p.issueURL(ws.Slug, issue.ID); link != "" {
+			if link := issueURL(p.appURL, ws.Slug, issue.ID); link != "" {
 				ack += "\n" + link
 			}
 			p.pushAck(ctx, installationID, creds, pusher, msg.DocID, ack)
@@ -308,8 +331,13 @@ func (p *InboundProcessor) handleMessage(
 	// 3. Explicit issue reference in message (e.g. LVIY-543) takes highest routing priority
 	// without overwriting the group's persistent binding.
 	if explicitNum, ok := extractExplicitIssueNumber(cleaned, ws.IssuePrefix); ok {
-		issue, err := p.dispatcher.FindIssueByNumber(ctx, inst.WorkspaceID, explicitNum)
+		issue, err := p.dispatcher.FindIssueByNumber(ctx, inst.WorkspaceID, inst.InstallerUserID, explicitNum)
 		if err != nil {
+			if errors.Is(err, ErrAccessDenied) {
+				markProcessed()
+				p.pushAck(ctx, installationID, creds, pusher, msg.DocID, "当前机器人安装人已无该工作区访问权限，请重新绑定。")
+				return nil
+			}
 			if errors.Is(err, pgx.ErrNoRows) {
 				markProcessed()
 				p.pushAck(ctx, installationID, creds, pusher, msg.DocID,
@@ -327,9 +355,14 @@ func (p *InboundProcessor) handleMessage(
 		DiscussionID:   msg.DocID,
 	})
 	if err == nil {
-		issue, getErr := p.dispatcher.GetIssueInWorkspace(ctx, binding.IssueID, inst.WorkspaceID)
+		issue, getErr := p.dispatcher.GetIssueInWorkspace(ctx, binding.IssueID, inst.WorkspaceID, inst.InstallerUserID)
 		if getErr == nil {
 			return p.dispatchToExistingIssue(ctx, inst, ws, agents, creds, pusher, msg, issue, cleaned, markProcessed)
+		}
+		if errors.Is(getErr, ErrAccessDenied) {
+			markProcessed()
+			p.pushAck(ctx, installationID, creds, pusher, msg.DocID, "当前机器人安装人已无权访问本群绑定的 Issue，请先 `unbind` 或重新绑定。")
+			return nil
 		}
 		if !errors.Is(getErr, pgx.ErrNoRows) {
 			return fmt.Errorf("wetalk: load bound issue: %w", getErr)
@@ -340,7 +373,12 @@ func (p *InboundProcessor) handleMessage(
 	}
 
 	// 5. No binding: auto-create a hidden wetalk_chat backing issue and bind this discussion.
-	targetAgent := resolveTargetAgent(cleaned, agents, inst.AgentID)
+	targetAgent, ok := resolveTargetAgent(cleaned, agents, inst.AgentID)
+	if !ok {
+		markProcessed()
+		p.pushAck(ctx, installationID, creds, pusher, msg.DocID, "默认绑定的 Multica 员工已归档或不存在，请在消息中 @ 其他活跃员工或重新绑定机器人。")
+		return nil
+	}
 	issue, err := p.dispatcher.CreateHiddenWeTalkIssue(ctx, CreateHiddenIssueParams{
 		WorkspaceID:     inst.WorkspaceID,
 		InstallationID:  installationID,
@@ -350,6 +388,11 @@ func (p *InboundProcessor) handleMessage(
 		Description:     formatWeTalkIssueDescription(msg, cleaned),
 	})
 	if err != nil {
+		if errors.Is(err, ErrAccessDenied) {
+			markProcessed()
+			p.pushAck(ctx, installationID, creds, pusher, msg.DocID, "当前机器人安装人已无该工作区访问权限，请重新绑定。")
+			return nil
+		}
 		return fmt.Errorf("wetalk: create hidden issue: %w", err)
 	}
 	if _, err := p.store.UpsertWeTalkDiscussionIssueBinding(ctx, db.UpsertWeTalkDiscussionIssueBindingParams{
@@ -365,7 +408,7 @@ func (p *InboundProcessor) handleMessage(
 
 	ack := fmt.Sprintf("已派给 %s 处理（%s）",
 		targetAgent.DisplayName(), formatIssueIdentifier(ws.IssuePrefix, issue.Number))
-	if link := p.issueURL(ws.Slug, issue.ID); link != "" {
+	if link := issueURL(p.appURL, ws.Slug, issue.ID); link != "" {
 		ack += "\n" + link
 	}
 	p.pushAck(ctx, installationID, creds, pusher, msg.DocID, ack)
@@ -377,27 +420,37 @@ func (p *InboundProcessor) dispatchToExistingIssue(
 	inst db.ChannelInstallation,
 	ws db.Workspace,
 	agents []db.Agent,
-	creds Credentials,
+	creds credentials,
 	pusher whiteboardPusher,
-	msg DiscussionMessage,
+	msg discussionMessage,
 	issue db.Issue,
 	prompt string,
 	markProcessed func(),
 ) error {
-	targetAgent := resolveTargetAgent(prompt, agents, inst.AgentID)
+	targetAgent, ok := resolveTargetAgent(prompt, agents, inst.AgentID)
+	if !ok {
+		markProcessed()
+		p.pushAck(ctx, inst.ID, creds, pusher, msg.DocID, "默认绑定的 Multica 员工已归档或不存在，请在消息中 @ 其他活跃员工或重新绑定机器人。")
+		return nil
+	}
 	body := formatWeTalkComment(targetAgent, msg, prompt)
 	if _, err := p.dispatcher.CreateIssueComment(ctx, CreateIssueCommentParams{
 		Issue:        issue,
 		AuthorUserID: inst.InstallerUserID,
 		Content:      body,
 	}); err != nil {
+		if errors.Is(err, ErrAccessDenied) {
+			markProcessed()
+			p.pushAck(ctx, inst.ID, creds, pusher, msg.DocID, "当前机器人安装人已无权访问目标 Issue，请重新绑定。")
+			return nil
+		}
 		return fmt.Errorf("wetalk: dispatch issue comment: %w", err)
 	}
 	markProcessed()
 
 	ack := fmt.Sprintf("已转交 %s 处理（%s）",
 		targetAgent.DisplayName(), formatIssueIdentifier(ws.IssuePrefix, issue.Number))
-	if link := p.issueURL(ws.Slug, issue.ID); link != "" {
+	if link := issueURL(p.appURL, ws.Slug, issue.ID); link != "" {
 		ack += "\n" + link
 	}
 	p.pushAck(ctx, inst.ID, creds, pusher, msg.DocID, ack)
@@ -407,7 +460,7 @@ func (p *InboundProcessor) dispatchToExistingIssue(
 func (p *InboundProcessor) pushAck(
 	ctx context.Context,
 	installationID pgtype.UUID,
-	creds Credentials,
+	creds credentials,
 	pusher whiteboardPusher,
 	docID, content string,
 ) {
@@ -416,7 +469,7 @@ func (p *InboundProcessor) pushAck(
 	}
 	pushCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), ackTimeout)
 	defer cancel()
-	res, err := pusher.PushWhiteboardMessage(pushCtx, WhiteboardPushRequest{
+	res, err := pusher.pushWhiteboardMessage(pushCtx, whiteboardPushRequest{
 		AgentVID: creds.AppID,
 		DocID:    docID,
 		Content:  content,
@@ -431,7 +484,7 @@ func (p *InboundProcessor) pushAck(
 	p.RecordBotMessage(installationID, res.MessageID)
 }
 
-func (p *InboundProcessor) isAddressedToBot(installationID pgtype.UUID, creds Credentials, msg DiscussionMessage) bool {
+func (p *InboundProcessor) isAddressedToBot(installationID pgtype.UUID, creds credentials, msg discussionMessage) bool {
 	for _, m := range msg.Mentions {
 		if strings.TrimSpace(m) == creds.AppID {
 			return true
@@ -448,18 +501,18 @@ func (p *InboundProcessor) isAddressedToBot(installationID pgtype.UUID, creds Cr
 	return false
 }
 
-func (p *InboundProcessor) issueURL(workspaceSlug string, issueID pgtype.UUID) string {
-	if p.appURL == "" || !issueID.Valid {
+func issueURL(appURL, workspaceSlug string, issueID pgtype.UUID) string {
+	if appURL == "" || !issueID.Valid {
 		return ""
 	}
 	slug := strings.TrimSpace(workspaceSlug)
 	if slug == "" {
-		return fmt.Sprintf("%s/issues/%s", p.appURL, util.UUIDToString(issueID))
+		return fmt.Sprintf("%s/issues/%s", appURL, util.UUIDToString(issueID))
 	}
-	return fmt.Sprintf("%s/%s/issues/%s", p.appURL, slug, util.UUIDToString(issueID))
+	return fmt.Sprintf("%s/%s/issues/%s", appURL, slug, util.UUIDToString(issueID))
 }
 
-func isBotAuthored(msg DiscussionMessage, botVID string) bool {
+func isBotAuthored(msg discussionMessage, botVID string) bool {
 	if msg.AuthorVID == botVID {
 		return true
 	}
@@ -477,16 +530,48 @@ func containsBotNameMention(content, botName string) bool {
 		return false
 	}
 	needle := "@" + botName
-	idx := strings.Index(content, needle)
-	if idx < 0 {
-		return false
+	for offset := 0; offset < len(content); {
+		rel := strings.Index(content[offset:], needle)
+		if rel < 0 {
+			return false
+		}
+		idx := offset + rel
+		beforeOK := idx == 0
+		if !beforeOK {
+			prev, _ := utf8.DecodeLastRuneInString(content[:idx])
+			beforeOK = !isASCIIEmailLocalChar(prev)
+		}
+		after := content[idx+len(needle):]
+		afterOK := after == ""
+		if !afterOK {
+			next, _ := utf8.DecodeRuneInString(after)
+			afterOK = isMentionTrailingBoundary(next)
+		}
+		if beforeOK && afterOK {
+			return true
+		}
+		offset = idx + 1
 	}
-	after := content[idx+len(needle):]
-	if after == "" {
+	return false
+}
+
+func isASCIIEmailLocalChar(r rune) bool {
+	return ('a' <= r && r <= 'z') ||
+		('A' <= r && r <= 'Z') ||
+		('0' <= r && r <= '9') ||
+		r == '_' || r == '.' || r == '-' || r == '+' || r == '%'
+}
+
+func isMentionTrailingBoundary(r rune) bool {
+	if unicode.IsSpace(r) {
 		return true
 	}
-	r, _ := utf8.DecodeRuneInString(after)
-	return r == ' ' || r == '\t' || r == '\n' || r == '\r' || r == ':' || r == '：' || r == ',' || r == '，' || r == '。' || r == '\u00a0'
+	switch r {
+	case ':', '：', ',', '，', '。', '!', '！', '?', '？', ';', '；', ')', '）', ']', '】', '」', '\u00a0':
+		return true
+	default:
+		return false
+	}
 }
 
 func stripBotMention(content, botName, botVID string) string {
@@ -577,8 +662,9 @@ func (a resolvedAgent) DisplayName() string {
 
 // resolveTargetAgent checks if the message explicitly names another active
 // workspace agent via "@<AgentName>" (longest name first to avoid prefix
-// collisions); otherwise falls back to the installation's default agent.
-func resolveTargetAgent(content string, agents []db.Agent, defaultAgentID pgtype.UUID) resolvedAgent {
+// collisions); otherwise falls back to the installation's default agent if it
+// is still active (present in ListAgents, which excludes archived agents).
+func resolveTargetAgent(content string, agents []db.Agent, defaultAgentID pgtype.UUID) (resolvedAgent, bool) {
 	sorted := make([]db.Agent, len(agents))
 	copy(sorted, agents)
 	sort.Slice(sorted, func(i, j int) bool {
@@ -590,18 +676,18 @@ func resolveTargetAgent(content string, agents []db.Agent, defaultAgentID pgtype
 			continue
 		}
 		if containsBotNameMention(content, name) {
-			return resolvedAgent{ID: a.ID, Name: name}
+			return resolvedAgent{ID: a.ID, Name: name}, true
 		}
 	}
 	for _, a := range agents {
 		if a.ID == defaultAgentID {
-			return resolvedAgent{ID: a.ID, Name: strings.TrimSpace(a.Name)}
+			return resolvedAgent{ID: a.ID, Name: strings.TrimSpace(a.Name)}, true
 		}
 	}
-	return resolvedAgent{ID: defaultAgentID}
+	return resolvedAgent{}, false
 }
 
-func formatWeTalkComment(agent resolvedAgent, msg DiscussionMessage, prompt string) string {
+func formatWeTalkComment(agent resolvedAgent, msg discussionMessage, prompt string) string {
 	sender := strings.TrimSpace(msg.AuthorName)
 	if sender == "" {
 		sender = msg.AuthorVID
@@ -614,7 +700,7 @@ func formatWeTalkComment(agent resolvedAgent, msg DiscussionMessage, prompt stri
 	return b.String()
 }
 
-func formatWeTalkIssueDescription(msg DiscussionMessage, prompt string) string {
+func formatWeTalkIssueDescription(msg discussionMessage, prompt string) string {
 	sender := strings.TrimSpace(msg.AuthorName)
 	if sender == "" {
 		sender = msg.AuthorVID

@@ -87,7 +87,10 @@ func (q *Queries) AddDelegatedSubscriber(ctx context.Context, arg AddDelegatedSu
 
 const addIssueSubscriber = `-- name: AddIssueSubscriber :execrows
 INSERT INTO issue_subscriber (issue_id, user_type, user_id, reason)
-VALUES ($1, $2, $3, $4)
+SELECT i.id, $1::text, $2::uuid, $3::text
+FROM issue i
+WHERE i.id = $4::uuid
+  AND ($1::text <> 'member' OR i.origin_type IS DISTINCT FROM 'wetalk_chat')
 ON CONFLICT (issue_id, user_type, user_id) DO UPDATE
 SET reason = EXCLUDED.reason
 WHERE issue_subscriber.unsubscribed_at IS NULL
@@ -96,10 +99,10 @@ WHERE issue_subscriber.unsubscribed_at IS NULL
 `
 
 type AddIssueSubscriberParams struct {
-	IssueID  pgtype.UUID `json:"issue_id"`
 	UserType string      `json:"user_type"`
 	UserID   pgtype.UUID `json:"user_id"`
 	Reason   string      `json:"reason"`
+	IssueID  pgtype.UUID `json:"issue_id"`
 }
 
 // Auto-subscribe path (creator / assignee / commenter / mentioned / autopilot /
@@ -121,10 +124,10 @@ type AddIssueSubscriberParams struct {
 // frontend insert a subscriber the DB had refused to write.
 func (q *Queries) AddIssueSubscriber(ctx context.Context, arg AddIssueSubscriberParams) (int64, error) {
 	result, err := q.db.Exec(ctx, addIssueSubscriber,
-		arg.IssueID,
 		arg.UserType,
 		arg.UserID,
 		arg.Reason,
+		arg.IssueID,
 	)
 	if err != nil {
 		return 0, err

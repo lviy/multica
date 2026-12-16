@@ -3,6 +3,7 @@ package wetalk
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -10,9 +11,11 @@ import (
 	"sync"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/multica-ai/multica/server/internal/events"
+	"github.com/multica-ai/multica/server/internal/projectaccess"
 	"github.com/multica-ai/multica/server/internal/util"
 	"github.com/multica-ai/multica/server/internal/util/secretbox"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
@@ -25,9 +28,10 @@ const (
 	maxOutboundBodyRunes = 1500
 )
 
-// OutboundStore is the narrow DB surface Outbound requires; *db.Queries
+// outboundStore is the narrow DB surface Outbound requires; *db.Queries
 // satisfies it directly.
-type OutboundStore interface {
+type outboundStore interface {
+	projectaccess.Querier
 	ListWeTalkDiscussionIssueBindingsByIssue(ctx context.Context, issueID pgtype.UUID) ([]db.WetalkDiscussionIssueBinding, error)
 	GetChannelInstallation(ctx context.Context, arg db.GetChannelInstallationParams) (db.ChannelInstallation, error)
 	GetIssue(ctx context.Context, id pgtype.UUID) (db.Issue, error)
@@ -38,7 +42,7 @@ type OutboundStore interface {
 // Outbound subscribes to EventCommentCreated on events.Bus and pushes agent
 // reply summaries back to any bound WeTalk discussion when reply_back is true.
 type Outbound struct {
-	store          OutboundStore
+	store          outboundStore
 	box            *secretbox.Box
 	appURL         string
 	httpClient     *http.Client
@@ -55,7 +59,7 @@ type Outbound struct {
 
 // NewOutbound constructs an Outbound subscriber.
 func NewOutbound(
-	store OutboundStore,
+	store outboundStore,
 	box *secretbox.Box,
 	appURL string,
 	httpClient *http.Client,
@@ -90,13 +94,28 @@ func (o *Outbound) Register(bus *events.Bus) {
 	bus.Subscribe(protocol.EventCommentCreated, o.handleEvent)
 }
 
-// Close cancels in-flight pushes and waits for spawned workers to exit.
-func (o *Outbound) Close() {
+// WaitWithTimeout stops accepting new outbound pushes, waits up to timeout for
+// in-flight pushes to drain cleanly, and cancels any remaining pushes if the
+// deadline elapses.
+func (o *Outbound) WaitWithTimeout(timeout time.Duration) bool {
 	o.mu.Lock()
 	o.closed = true
 	o.mu.Unlock()
-	o.cancel()
-	o.wg.Wait()
+
+	done := make(chan struct{})
+	go func() {
+		o.wg.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		o.cancel()
+		return true
+	case <-time.After(timeout):
+		o.cancel()
+		return false
+	}
 }
 
 type commentEventPayload struct {
@@ -186,22 +205,36 @@ func (o *Outbound) deliver(ctx context.Context, issueID, authorAgentID pgtype.UU
 	}
 
 	issueRef := formatIssueIdentifier(ws.IssuePrefix, issue.Number)
-	issueLink := o.issueURL(ws.Slug, issue.ID)
+	issueLink := issueURL(o.appURL, ws.Slug, issue.ID)
 
 	for _, binding := range bindings {
 		inst, err := o.store.GetChannelInstallation(ctx, db.GetChannelInstallationParams{
 			ID:          binding.InstallationID,
-			ChannelType: string(TypeWeTalk),
+			ChannelType: string(typeWeTalk),
 		})
 		if err != nil {
 			o.logger.WarnContext(ctx, "wetalk: load installation for outbound failed",
 				"installation_id", util.UUIDToString(binding.InstallationID), "error", err)
 			continue
 		}
-		if inst.ChannelType != string(TypeWeTalk) || inst.Status != "active" || inst.WorkspaceID != issue.WorkspaceID {
+		if inst.ChannelType != string(typeWeTalk) || inst.Status != "active" || inst.WorkspaceID != issue.WorkspaceID {
 			continue
 		}
-		creds, err := DecodeCredentials(inst.Config, o.box)
+		allowed, accessErr := canInstallerAccessIssue(ctx, o.store, inst.WorkspaceID, inst.InstallerUserID, issue.ProjectID)
+		if accessErr != nil {
+			o.logger.WarnContext(ctx, "wetalk: verify installer access for outbound failed",
+				"installation_id", util.UUIDToString(inst.ID),
+				"issue_id", util.UUIDToString(issueID),
+				"error", accessErr)
+			continue
+		}
+		if !allowed {
+			o.logger.WarnContext(ctx, "wetalk: suppressed outbound reply; installer lacks workspace or project access",
+				"installation_id", util.UUIDToString(inst.ID),
+				"issue_id", util.UUIDToString(issueID))
+			continue
+		}
+		creds, err := decodeCredentials(inst.Config, o.box)
 		if err != nil {
 			o.logger.WarnContext(ctx, "wetalk: decode installation credentials for outbound failed",
 				"installation_id", util.UUIDToString(inst.ID), "error", err)
@@ -218,8 +251,8 @@ func (o *Outbound) deliver(ctx context.Context, issueID, authorAgentID pgtype.UU
 		}
 		formatted := formatOutboundReply(prefixName, content, issueRef, issueLink)
 
-		client := NewClient(creds.ServerURL, creds.APIKey, o.httpClient)
-		res, err := client.PushWhiteboardMessage(ctx, WhiteboardPushRequest{
+		c := newClient(creds.ServerURL, creds.APIKey, o.httpClient)
+		res, err := c.pushWhiteboardMessage(ctx, whiteboardPushRequest{
 			AgentVID: creds.AppID,
 			DocID:    binding.DiscussionID,
 			Content:  formatted,
@@ -238,15 +271,25 @@ func (o *Outbound) deliver(ctx context.Context, issueID, authorAgentID pgtype.UU
 	}
 }
 
-func (o *Outbound) issueURL(workspaceSlug string, issueID pgtype.UUID) string {
-	if o.appURL == "" || !issueID.Valid {
-		return ""
+func canInstallerAccessIssue(ctx context.Context, q projectaccess.Querier, workspaceID, installerUserID, projectID pgtype.UUID) (bool, error) {
+	member, err := q.GetMemberByUserAndWorkspace(ctx, db.GetMemberByUserAndWorkspaceParams{
+		UserID:      installerUserID,
+		WorkspaceID: workspaceID,
+	})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return false, nil
+		}
+		return false, err
 	}
-	slug := strings.TrimSpace(workspaceSlug)
-	if slug == "" {
-		return fmt.Sprintf("%s/issues/%s", o.appURL, util.UUIDToString(issueID))
+	if projectaccess.IsGuestRole(member.Role) {
+		return false, nil
 	}
-	return fmt.Sprintf("%s/%s/issues/%s", o.appURL, slug, util.UUIDToString(issueID))
+	hidden, err := projectaccess.ForMember(ctx, q, member)
+	if err != nil {
+		return false, err
+	}
+	return hidden.CanSeeProject(projectID), nil
 }
 
 func formatOutboundReply(agentName, content, issueRef, issueLink string) string {

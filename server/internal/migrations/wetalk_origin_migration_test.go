@@ -73,6 +73,34 @@ func TestWeTalkOriginMigrationsUpDownAndCatalog(t *testing.T) {
 	applyMigrationFile(t, ctx, conn.Conn(), "756_issue_origin_wetalk_chat.down.sql")
 	assertWeTalkOriginConstraint(t, ctx, conn.Conn(), true, false)
 	assertWeTalkOriginRejected(t, ctx, conn.Conn(), "00000000-0000-4000-8000-000000000003")
+
+	// Verify 758 (table without FKs) and 759 (single-statement CONCURRENTLY index).
+	applyMigrationFile(t, ctx, conn.Conn(), "758_wetalk_discussion_issue_binding.up.sql")
+	var fkCount int
+	if err := conn.QueryRow(ctx, `
+		SELECT count(*)
+		FROM pg_constraint
+		WHERE conrelid = 'wetalk_discussion_issue_binding'::regclass AND contype = 'f'
+	`).Scan(&fkCount); err != nil {
+		t.Fatalf("inspect wetalk_discussion_issue_binding FKs: %v", err)
+	}
+	if fkCount != 0 {
+		t.Fatalf("wetalk_discussion_issue_binding has %d foreign keys, want 0", fkCount)
+	}
+	applyMigrationFile(t, ctx, conn.Conn(), "759_wetalk_discussion_issue_binding_issue_idx.up.sql")
+	var idxValid bool
+	if err := conn.QueryRow(ctx, `
+		SELECT indisvalid
+		FROM pg_index
+		WHERE indexrelid = 'idx_wetalk_discussion_issue_binding_issue_id'::regclass
+	`).Scan(&idxValid); err != nil {
+		t.Fatalf("inspect concurrent index: %v", err)
+	}
+	if !idxValid {
+		t.Fatal("idx_wetalk_discussion_issue_binding_issue_id is not valid")
+	}
+	applyMigrationFile(t, ctx, conn.Conn(), "759_wetalk_discussion_issue_binding_issue_idx.down.sql")
+	applyMigrationFile(t, ctx, conn.Conn(), "758_wetalk_discussion_issue_binding.down.sql")
 }
 
 func assertWeTalkOriginConstraint(t *testing.T, ctx context.Context, conn *pgx.Conn, wantValidated, wantWeTalk bool) {

@@ -50,6 +50,32 @@ func (q *Queries) GetWeTalkDiscussionIssueBinding(ctx context.Context, arg GetWe
 	return i, err
 }
 
+const listWeTalkDiscussionIDsByInstallation = `-- name: ListWeTalkDiscussionIDsByInstallation :many
+SELECT discussion_id FROM wetalk_discussion_issue_binding
+WHERE installation_id = $1
+ORDER BY updated_at DESC
+`
+
+func (q *Queries) ListWeTalkDiscussionIDsByInstallation(ctx context.Context, installationID pgtype.UUID) ([]string, error) {
+	rows, err := q.db.Query(ctx, listWeTalkDiscussionIDsByInstallation, installationID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var discussion_id string
+		if err := rows.Scan(&discussion_id); err != nil {
+			return nil, err
+		}
+		items = append(items, discussion_id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listWeTalkDiscussionIssueBindingsByIssue = `-- name: ListWeTalkDiscussionIssueBindingsByIssue :many
 SELECT installation_id, discussion_id, issue_id, updated_at FROM wetalk_discussion_issue_binding
 WHERE issue_id = $1

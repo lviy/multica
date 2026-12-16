@@ -31,14 +31,14 @@ func TestClientValidateSession(t *testing.T) {
 	}))
 	defer server.Close()
 
-	client := NewClient(server.URL+"/", " api-key ", server.Client())
-	info, err := client.ValidateSession(context.Background())
+	client := newClient(server.URL+"/", " api-key ", server.Client())
+	info, err := client.validateSession(context.Background())
 	if err != nil {
 		t.Fatalf("ValidateSession: %v", err)
 	}
-	want := SessionInfo{ID: "2199025088954", EngName: "xeryliu", Name: "刘"}
+	want := sessionInfo{ID: "2199025088954", EngName: "xeryliu", Name: "刘"}
 	if info != want {
-		t.Fatalf("SessionInfo = %+v, want %+v", info, want)
+		t.Fatalf("sessionInfo = %+v, want %+v", info, want)
 	}
 }
 
@@ -58,9 +58,9 @@ func TestClientValidateSessionUnauthorized(t *testing.T) {
 				_, _ = w.Write([]byte(tc.body))
 			}))
 			defer server.Close()
-			client := NewClient(server.URL, "bad-key", server.Client())
-			if _, err := client.ValidateSession(context.Background()); !errors.Is(err, ErrAuthRejected) {
-				t.Fatalf("error = %v, want ErrAuthRejected", err)
+			client := newClient(server.URL, "bad-key", server.Client())
+			if _, err := client.validateSession(context.Background()); !errors.Is(err, errAuthRejected) {
+				t.Fatalf("error = %v, want errAuthRejected", err)
 			}
 		})
 	}
@@ -68,7 +68,7 @@ func TestClientValidateSessionUnauthorized(t *testing.T) {
 
 func TestClientSubscribeEvents(t *testing.T) {
 	longContent := strings.Repeat("x", 128*1024)
-	message := DiscussionMessage{
+	message := discussionMessage{
 		DocID:      "doc-1",
 		MessageID:  "message-1",
 		AuthorVID:  "2199025088954",
@@ -103,20 +103,26 @@ func TestClientSubscribeEvents(t *testing.T) {
 	}))
 	defer server.Close()
 
-	client := NewClient(server.URL, "api-key", server.Client())
-	var events []SSEEvent
-	err := client.SubscribeEvents(context.Background(), SubscribeTarget{ProjectID: "project-1"}, func(event SSEEvent) error {
+	client := newClient(server.URL, "api-key", server.Client())
+	var events []sseEvent
+	var subscribedCalled bool
+	err := client.subscribeEvents(context.Background(), subscribeTarget{ProjectID: "project-1"}, func() {
+		subscribedCalled = true
+	}, func(event sseEvent) error {
 		events = append(events, event)
 		return nil
 	})
 	if err != nil {
-		t.Fatalf("SubscribeEvents: %v", err)
+		t.Fatalf("subscribeEvents: %v", err)
+	}
+	if !subscribedCalled {
+		t.Fatal("onSubscribed callback was not invoked")
 	}
 	if len(events) != 3 {
 		t.Fatalf("received %d events, want 3 (subscribed and ping must be ignored): %+v", len(events), events)
 	}
-	if events[0].Kind != "message" || !reflect.DeepEqual(events[0].DiscussionMessage, message) {
-		t.Errorf("message event mismatch: kind=%q message=%+v", events[0].Kind, events[0].DiscussionMessage)
+	if events[0].Kind != "message" || !reflect.DeepEqual(events[0].discussionMessage, message) {
+		t.Errorf("message event mismatch: kind=%q message=%+v", events[0].Kind, events[0].discussionMessage)
 	}
 	if len(events[0].Content) != 128*1024 {
 		t.Errorf("long content length = %d", len(events[0].Content))
@@ -142,9 +148,9 @@ func TestClientSubscribeEventsDocIDs(t *testing.T) {
 	}))
 	defer server.Close()
 
-	client := NewClient(server.URL, "api-key", server.Client())
-	var events []SSEEvent
-	if err := client.SubscribeEvents(context.Background(), SubscribeTarget{DocIDs: []string{"doc-1", "doc-2"}}, func(event SSEEvent) error {
+	client := newClient(server.URL, "api-key", server.Client())
+	var events []sseEvent
+	if err := client.subscribeEvents(context.Background(), subscribeTarget{DocIDs: []string{"doc-1", "doc-2"}}, nil, func(event sseEvent) error {
 		events = append(events, event)
 		return nil
 	}); err != nil {
@@ -162,14 +168,14 @@ func TestClientSubscribeEventsRejectsHTTP200JSON(t *testing.T) {
 	}))
 	defer server.Close()
 
-	client := NewClient(server.URL, "bad-key", server.Client())
+	client := newClient(server.URL, "bad-key", server.Client())
 	called := false
-	err := client.SubscribeEvents(context.Background(), SubscribeTarget{ProjectID: "project-1"}, func(SSEEvent) error {
+	err := client.subscribeEvents(context.Background(), subscribeTarget{ProjectID: "project-1"}, nil, func(sseEvent) error {
 		called = true
 		return nil
 	})
-	if !errors.Is(err, ErrAuthRejected) {
-		t.Fatalf("error = %v, want ErrAuthRejected", err)
+	if !errors.Is(err, errAuthRejected) {
+		t.Fatalf("error = %v, want errAuthRejected", err)
 	}
 	if called {
 		t.Fatal("onEvent was called for a JSON auth rejection")
@@ -191,10 +197,10 @@ func TestClientSubscribeEventsContextCancel(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	client := NewClient(server.URL, "api-key", server.Client())
+	client := newClient(server.URL, "api-key", server.Client())
 	errCh := make(chan error, 1)
 	go func() {
-		errCh <- client.SubscribeEvents(ctx, SubscribeTarget{ProjectID: "project-1"}, func(SSEEvent) error { return nil })
+		errCh <- client.subscribeEvents(ctx, subscribeTarget{ProjectID: "project-1"}, nil, func(sseEvent) error { return nil })
 	}()
 	select {
 	case <-started:
@@ -228,12 +234,12 @@ func TestClientFetchMessagesSince(t *testing.T) {
 	}))
 	defer server.Close()
 
-	client := NewClient(server.URL, "api-key", server.Client())
-	messages, err := client.FetchMessagesSince(context.Background(), "doc-1", 1700000000000)
+	client := newClient(server.URL, "api-key", server.Client())
+	messages, err := client.fetchMessagesSince(context.Background(), "doc-1", 1700000000000)
 	if err != nil {
 		t.Fatalf("FetchMessagesSince: %v", err)
 	}
-	want := []DiscussionMessage{{
+	want := []discussionMessage{{
 		DocID: "doc-1", MessageID: "message-1", AuthorVID: "vid-1", AuthorName: "Alice",
 		Content: "hello", MsgKind: "text", Mentions: []string{"a_knot_b8b40eb670"},
 		ReplyTo: "message-0", Timestamp: 1700000000001,
@@ -244,7 +250,7 @@ func TestClientFetchMessagesSince(t *testing.T) {
 }
 
 func TestClientPushWhiteboardMessage(t *testing.T) {
-	wantRequest := WhiteboardPushRequest{
+	wantRequest := whiteboardPushRequest{
 		AgentVID: "a_knot_b8b40eb670",
 		DocID:    "doc-1",
 		Content:  "已派单 LVIY-543",
@@ -260,7 +266,7 @@ func TestClientPushWhiteboardMessage(t *testing.T) {
 		if got := r.Header.Get("Content-Type"); got != "application/json" {
 			t.Errorf("Content-Type = %q", got)
 		}
-		var got WhiteboardPushRequest
+		var got whiteboardPushRequest
 		if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
 			t.Errorf("decode request: %v", err)
 		}
@@ -272,8 +278,8 @@ func TestClientPushWhiteboardMessage(t *testing.T) {
 	}))
 	defer server.Close()
 
-	client := NewClient(server.URL, "api-key", server.Client())
-	result, err := client.PushWhiteboardMessage(context.Background(), wantRequest)
+	client := newClient(server.URL, "api-key", server.Client())
+	result, err := client.pushWhiteboardMessage(context.Background(), wantRequest)
 	if err != nil {
 		t.Fatalf("PushWhiteboardMessage: %v", err)
 	}
@@ -294,8 +300,8 @@ func TestClientPushWhiteboardMessageOmitsEmptyMentions(t *testing.T) {
 		_, _ = fmt.Fprint(w, `{"started":true,"messageId":"message-ack"}`)
 	}))
 	defer server.Close()
-	client := NewClient(server.URL, "api-key", server.Client())
-	_, err := client.PushWhiteboardMessage(context.Background(), WhiteboardPushRequest{AgentVID: "agent", DocID: "doc", Content: "ack"})
+	client := newClient(server.URL, "api-key", server.Client())
+	_, err := client.pushWhiteboardMessage(context.Background(), whiteboardPushRequest{AgentVID: "agent", DocID: "doc", Content: "ack"})
 	if err != nil {
 		t.Fatalf("PushWhiteboardMessage: %v", err)
 	}
@@ -320,21 +326,21 @@ func TestClientPushWhiteboardMessageErrors(t *testing.T) {
 				_, _ = w.Write([]byte(tc.body))
 			}))
 			defer server.Close()
-			client := NewClient(server.URL, "api-key", server.Client())
-			_, err := client.PushWhiteboardMessage(context.Background(), WhiteboardPushRequest{AgentVID: "agent", DocID: "doc", Content: "ack"})
+			client := newClient(server.URL, "api-key", server.Client())
+			_, err := client.pushWhiteboardMessage(context.Background(), whiteboardPushRequest{AgentVID: "agent", DocID: "doc", Content: "ack"})
 			if err == nil {
 				t.Fatal("PushWhiteboardMessage succeeded, want error")
 			}
-			if tc.authError != errors.Is(err, ErrAuthRejected) {
-				t.Fatalf("errors.Is(ErrAuthRejected) = %v, want %v (error %v)", errors.Is(err, ErrAuthRejected), tc.authError, err)
+			if tc.authError != errors.Is(err, errAuthRejected) {
+				t.Fatalf("errors.Is(errAuthRejected) = %v, want %v (error %v)", errors.Is(err, errAuthRejected), tc.authError, err)
 			}
 		})
 	}
 }
 
-func marshalEventJSON(t *testing.T, kind string, message DiscussionMessage) string {
+func marshalEventJSON(t *testing.T, kind string, message discussionMessage) string {
 	t.Helper()
-	raw, err := json.Marshal(SSEEvent{Kind: kind, DiscussionMessage: message})
+	raw, err := json.Marshal(sseEvent{Kind: kind, discussionMessage: message})
 	if err != nil {
 		t.Fatalf("marshal SSE event: %v", err)
 	}
@@ -348,13 +354,13 @@ func TestClientValidateSessionTopLevelVID(t *testing.T) {
 	}))
 	defer server.Close()
 
-	client := NewClient(server.URL, "api-key", server.Client())
-	info, err := client.ValidateSession(context.Background())
+	client := newClient(server.URL, "api-key", server.Client())
+	info, err := client.validateSession(context.Background())
 	if err != nil {
 		t.Fatalf("ValidateSession: %v", err)
 	}
 	if info.ID != "2199025088954" || info.EngName != "xeryliu" || info.Name != "刘" {
-		t.Fatalf("SessionInfo = %+v", info)
+		t.Fatalf("sessionInfo = %+v", info)
 	}
 }
 
@@ -366,13 +372,13 @@ func TestClientSubscribeEvents502IsRetryable(t *testing.T) {
 	}))
 	defer server.Close()
 
-	client := NewClient(server.URL, "api-key", server.Client())
-	err := client.SubscribeEvents(context.Background(), SubscribeTarget{ProjectID: "project-1"}, func(SSEEvent) error { return nil })
+	client := newClient(server.URL, "api-key", server.Client())
+	err := client.subscribeEvents(context.Background(), subscribeTarget{ProjectID: "project-1"}, nil, func(sseEvent) error { return nil })
 	if err == nil {
 		t.Fatal("expected error for HTTP 502")
 	}
-	if errors.Is(err, ErrAuthRejected) {
-		t.Fatalf("HTTP 502 must be retryable, not ErrAuthRejected: %v", err)
+	if errors.Is(err, errAuthRejected) {
+		t.Fatalf("HTTP 502 must be retryable, not errAuthRejected: %v", err)
 	}
 }
 
@@ -386,8 +392,8 @@ func TestClientFetchMessagesSinceAlternateWireShapes(t *testing.T) {
 	}))
 	defer server.Close()
 
-	client := NewClient(server.URL, "api-key", server.Client())
-	msgs, err := client.FetchMessagesSince(context.Background(), "doc-42", 1700000000000)
+	client := newClient(server.URL, "api-key", server.Client())
+	msgs, err := client.fetchMessagesSince(context.Background(), "doc-42", 1700000000000)
 	if err != nil {
 		t.Fatalf("FetchMessagesSince: %v", err)
 	}
@@ -399,5 +405,88 @@ func TestClientFetchMessagesSinceAlternateWireShapes(t *testing.T) {
 		got.MsgKind != "text" || got.ReplyTo != "m0" || got.ReplyToAuthorVID != "a_knot_b8b40eb670" ||
 		!reflect.DeepEqual(got.Mentions, []string{"a_knot_b8b40eb670"}) {
 		t.Fatalf("unexpected decoded message: %+v", got)
+	}
+}
+
+func TestClientSubscribeEventsIdleTimeoutAndHeartbeatReset(t *testing.T) {
+	silentServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
+		<-r.Context().Done()
+	}))
+	defer silentServer.Close()
+
+	c := newClient(silentServer.URL, "api-key", silentServer.Client())
+	c.streamIdleTimeout = 60 * time.Millisecond
+	start := time.Now()
+	err := c.subscribeEvents(context.Background(), subscribeTarget{ProjectID: "p1"}, nil, func(sseEvent) error { return nil })
+	if err == nil || !strings.Contains(err.Error(), "idle timeout") {
+		t.Fatalf("silent stream err = %v, want idle timeout", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("idle timeout took %s, expected prompt teardown", elapsed)
+	}
+
+	pingServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		flusher, _ := w.(http.Flusher)
+		for i := 0; i < 4; i++ {
+			_, _ = fmt.Fprint(w, ": ping\n\n")
+			if flusher != nil {
+				flusher.Flush()
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		_, _ = fmt.Fprint(w, "data: {\"kind\":\"doc_edit\",\"docId\":\"doc-alive\"}\n\n")
+		if flusher != nil {
+			flusher.Flush()
+		}
+	}))
+	defer pingServer.Close()
+
+	c2 := newClient(pingServer.URL, "api-key", pingServer.Client())
+	c2.streamIdleTimeout = 70 * time.Millisecond
+	var got []sseEvent
+	if err := c2.subscribeEvents(context.Background(), subscribeTarget{ProjectID: "p1"}, nil, func(ev sseEvent) error {
+		got = append(got, ev)
+		return nil
+	}); err != nil {
+		t.Fatalf("heartbeat stream failed: %v", err)
+	}
+	if len(got) != 1 || got[0].DocID != "doc-alive" {
+		t.Fatalf("heartbeat stream events = %+v, want doc-alive", got)
+	}
+}
+
+func TestClientSubscribeEventsDistinguishes403TargetForbidden(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		ct     string
+		body   string
+	}{
+		{name: "HTTP 403", status: http.StatusForbidden, ct: "application/json", body: `{"code":403,"message":"forbidden"}`},
+		{name: "HTTP 200 JSON 403", status: http.StatusOK, ct: "application/json", body: `{"code":403,"message":"no project access"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", tc.ct)
+				w.WriteHeader(tc.status)
+				_, _ = fmt.Fprint(w, tc.body)
+			}))
+			defer server.Close()
+			c := newClient(server.URL, "api-key", server.Client())
+			err := c.subscribeEvents(context.Background(), subscribeTarget{ProjectID: "p-forbidden"}, nil, func(sseEvent) error { return nil })
+			if !errors.Is(err, errTargetForbidden) {
+				t.Fatalf("err = %v, want errTargetForbidden", err)
+			}
+			if errors.Is(err, errAuthRejected) {
+				t.Fatalf("403 must not be classified as global errAuthRejected: %v", err)
+			}
+		})
 	}
 }

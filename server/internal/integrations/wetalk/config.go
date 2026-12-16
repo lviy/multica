@@ -15,16 +15,16 @@ import (
 	"github.com/multica-ai/multica/server/internal/util/secretbox"
 )
 
-// TypeWeTalk is the channel discriminator for the WeTalk adapter.
-const TypeWeTalk channel.Type = "wetalk"
+const (
+	typeWeTalk            channel.Type = "wetalk"
+	maxSubscriptionDocIDs              = 50
+)
 
-const maxSubscriptionDocIDs = 50
-
-// InstallConfig is the JSON shape stored in channel_installation.config.
+// installConfig is the JSON shape stored in channel_installation.config.
 // AppID is the whiteboard bot's agent_vid, which also fills the generic
 // (channel_type, config->>'app_id') routing slot. APIKeyEncrypted is base64-
 // encoded secretbox ciphertext; plaintext API keys never belong in this struct.
-type InstallConfig struct {
+type installConfig struct {
 	AppID             string   `json:"app_id"`
 	ServerURL         string   `json:"server_url"`
 	BotName           string   `json:"bot_name,omitempty"`
@@ -35,9 +35,9 @@ type InstallConfig struct {
 	APIKeyEncrypted   string   `json:"api_key_encrypted"`
 }
 
-// Credentials is the validated, decrypted configuration used by the transport.
-type Credentials struct {
-	InstallConfig
+// credentials is the validated, decrypted configuration used by the transport.
+type credentials struct {
+	installConfig
 	APIKey string
 }
 
@@ -53,15 +53,13 @@ type PublicConfig struct {
 	ReplyBack         bool     `json:"reply_back"`
 }
 
-// EncodeConfig validates cfg and apiKey, encrypts the key, and returns the JSON
-// blob to persist. The caller owns apiKey; cfg never needs a plaintext-key field.
-func EncodeConfig(cfg InstallConfig, apiKey string, box *secretbox.Box) (json.RawMessage, error) {
+func encodeConfig(cfg installConfig, apiKey string, box *secretbox.Box) (json.RawMessage, error) {
 	if box == nil {
 		return nil, errors.New("wetalk: secretbox is required")
 	}
 	cfg = normalizeConfig(cfg)
 	apiKey = strings.TrimSpace(apiKey)
-	if err := validateConfig(cfg, apiKey); err != nil {
+	if err := validateConfig(cfg, apiKey, true); err != nil {
 		return nil, err
 	}
 	sealed, err := box.Seal([]byte(apiKey))
@@ -76,43 +74,40 @@ func EncodeConfig(cfg InstallConfig, apiKey string, box *secretbox.Box) (json.Ra
 	return raw, nil
 }
 
-// DecodeCredentials parses, validates, and decrypts a stored installation
-// config. A nil box is rejected rather than silently treating ciphertext as
-// plaintext.
-func DecodeCredentials(raw json.RawMessage, box *secretbox.Box) (Credentials, error) {
+func decodeCredentials(raw json.RawMessage, box *secretbox.Box) (credentials, error) {
 	if box == nil {
-		return Credentials{}, errors.New("wetalk: secretbox is required")
+		return credentials{}, errors.New("wetalk: secretbox is required")
 	}
 	if len(raw) == 0 {
-		return Credentials{}, errors.New("wetalk: empty installation config")
+		return credentials{}, errors.New("wetalk: empty installation config")
 	}
-	var cfg InstallConfig
+	var cfg installConfig
 	if err := json.Unmarshal(raw, &cfg); err != nil {
-		return Credentials{}, fmt.Errorf("wetalk: decode installation config: %w", err)
+		return credentials{}, fmt.Errorf("wetalk: decode installation config: %w", err)
 	}
 	cfg = normalizeConfig(cfg)
 	if cfg.APIKeyEncrypted == "" {
-		return Credentials{}, errors.New("wetalk: api_key_encrypted is required")
+		return credentials{}, errors.New("wetalk: api_key_encrypted is required")
 	}
 	ciphertext, err := base64.StdEncoding.DecodeString(stripWhitespace(cfg.APIKeyEncrypted))
 	if err != nil {
-		return Credentials{}, fmt.Errorf("wetalk: decode encrypted API key: %w", err)
+		return credentials{}, fmt.Errorf("wetalk: decode encrypted API key: %w", err)
 	}
 	plaintext, err := box.Open(ciphertext)
 	if err != nil {
-		return Credentials{}, fmt.Errorf("wetalk: decrypt API key: %w", err)
+		return credentials{}, fmt.Errorf("wetalk: decrypt API key: %w", err)
 	}
 	apiKey := strings.TrimSpace(string(plaintext))
-	if err := validateConfig(cfg, apiKey); err != nil {
-		return Credentials{}, err
+	if err := validateConfig(cfg, apiKey, true); err != nil {
+		return credentials{}, err
 	}
-	return Credentials{InstallConfig: cfg, APIKey: apiKey}, nil
+	return credentials{installConfig: cfg, APIKey: apiKey}, nil
 }
 
 // DecodePublicConfig extracts the display-safe fields from a stored config. A
 // decode miss returns the zero value so a malformed row does not break listing.
 func DecodePublicConfig(raw json.RawMessage) PublicConfig {
-	var cfg InstallConfig
+	var cfg installConfig
 	_ = json.Unmarshal(raw, &cfg)
 	cfg = normalizeConfig(cfg)
 	return PublicConfig{
@@ -126,9 +121,7 @@ func DecodePublicConfig(raw json.RawMessage) PublicConfig {
 	}
 }
 
-// IsSenderAllowed reports whether vid is explicitly present in the sender
-// allowlist. Empty VIDs are never allowed.
-func (c InstallConfig) IsSenderAllowed(vid string) bool {
+func (c installConfig) isSenderAllowed(vid string) bool {
 	vid = strings.TrimSpace(vid)
 	if vid == "" {
 		return false
@@ -141,7 +134,7 @@ func (c InstallConfig) IsSenderAllowed(vid string) bool {
 	return false
 }
 
-func validateConfig(cfg InstallConfig, apiKey string) error {
+func validateConfig(cfg installConfig, apiKey string, requireAllowlist bool) error {
 	switch {
 	case cfg.AppID == "":
 		return errors.New("wetalk: app_id is required")
@@ -151,7 +144,7 @@ func validateConfig(cfg InstallConfig, apiKey string) error {
 		return errors.New("wetalk: project_ids or doc_ids is required")
 	case len(cfg.DocIDs) > maxSubscriptionDocIDs:
 		return fmt.Errorf("wetalk: doc_ids exceeds the %d-item limit", maxSubscriptionDocIDs)
-	case len(cfg.AllowedSenderVIDs) == 0:
+	case requireAllowlist && len(cfg.AllowedSenderVIDs) == 0:
 		return errors.New("wetalk: allowed_sender_vids is required")
 	}
 	u, err := url.Parse(cfg.ServerURL)
@@ -167,7 +160,7 @@ func validateConfig(cfg InstallConfig, apiKey string) error {
 	return nil
 }
 
-func normalizeConfig(cfg InstallConfig) InstallConfig {
+func normalizeConfig(cfg installConfig) installConfig {
 	cfg.AppID = strings.TrimSpace(cfg.AppID)
 	cfg.ServerURL = strings.TrimRight(strings.TrimSpace(cfg.ServerURL), "/")
 	cfg.BotName = strings.TrimSpace(cfg.BotName)

@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
-	"net/url"
 	"reflect"
 	"strings"
 	"time"
@@ -134,7 +133,7 @@ type RegisterParams struct {
 // AllowedSenderVIDs to the authenticated user's VID if omitted, encrypts the
 // key at rest, upserts channel_installation, and wakes engine.Supervisor.
 func (s *InstallService) Register(ctx context.Context, p RegisterParams) (db.ChannelInstallation, error) {
-	cfg := normalizeConfig(InstallConfig{
+	cfg := normalizeConfig(installConfig{
 		AppID:             p.AppID,
 		ServerURL:         p.ServerURL,
 		BotName:           p.BotName,
@@ -145,14 +144,14 @@ func (s *InstallService) Register(ctx context.Context, p RegisterParams) (db.Cha
 	})
 	apiKey := strings.TrimSpace(p.APIKey)
 
-	if err := prevalidateRegisterInputs(cfg, apiKey); err != nil {
+	if err := validateConfig(cfg, apiKey, false); err != nil {
 		return db.ChannelInstallation{}, fmt.Errorf("%w: %v", ErrInvalidConfig, err)
 	}
 
-	client := NewClient(cfg.ServerURL, apiKey, s.httpClient)
-	sess, err := client.ValidateSession(ctx)
+	c := newClient(cfg.ServerURL, apiKey, s.httpClient)
+	sess, err := c.validateSession(ctx)
 	if err != nil {
-		if errors.Is(err, ErrAuthRejected) {
+		if errors.Is(err, errAuthRejected) {
 			return db.ChannelInstallation{}, fmt.Errorf("%w: %v", ErrCredentialsRejected, err)
 		}
 		return db.ChannelInstallation{}, fmt.Errorf("%w: %v", ErrCredentialsUnverifiable, err)
@@ -164,7 +163,7 @@ func (s *InstallService) Register(ctx context.Context, p RegisterParams) (db.Cha
 		cfg.AllowedSenderVIDs = []string{strings.TrimSpace(sess.ID)}
 	}
 
-	cfgJSON, err := EncodeConfig(cfg, apiKey, s.box)
+	cfgJSON, err := encodeConfig(cfg, apiKey, s.box)
 	if err != nil {
 		return db.ChannelInstallation{}, fmt.Errorf("%w: %v", ErrInvalidConfig, err)
 	}
@@ -177,28 +176,6 @@ func (s *InstallService) Register(ctx context.Context, p RegisterParams) (db.Cha
 	return inst, nil
 }
 
-func prevalidateRegisterInputs(cfg InstallConfig, apiKey string) error {
-	switch {
-	case cfg.AppID == "":
-		return errors.New("app_id is required")
-	case apiKey == "":
-		return errors.New("api_key is required")
-	case len(cfg.ProjectIDs) == 0 && len(cfg.DocIDs) == 0:
-		return errors.New("project_ids or doc_ids is required")
-	case len(cfg.DocIDs) > maxSubscriptionDocIDs:
-		return fmt.Errorf("doc_ids exceeds the %d-item limit", maxSubscriptionDocIDs)
-	case containsBlank(cfg.ProjectIDs) || containsBlank(cfg.DocIDs):
-		return errors.New("project_ids and doc_ids cannot contain blank IDs")
-	case containsBlank(cfg.AllowedSenderVIDs):
-		return errors.New("allowed_sender_vids cannot contain blank VIDs")
-	}
-	u, err := url.Parse(cfg.ServerURL)
-	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
-		return errors.New("server_url must be an absolute http/https URL")
-	}
-	return nil
-}
-
 func (s *InstallService) persistInstall(ctx context.Context, wsID, agentID, installerID pgtype.UUID, appID string, configJSON []byte) (db.ChannelInstallation, error) {
 	tx, err := s.tx.Begin(ctx)
 	if err != nil {
@@ -208,7 +185,7 @@ func (s *InstallService) persistInstall(ctx context.Context, wsID, agentID, inst
 	qtx := s.q.WithTx(tx)
 
 	if _, err := qtx.ReclaimDeadChannelInstallationByAppID(ctx, db.ReclaimDeadChannelInstallationByAppIDParams{
-		ChannelType: string(TypeWeTalk),
+		ChannelType: string(typeWeTalk),
 		AppID:       appID,
 		WorkspaceID: wsID,
 		AgentID:     agentID,
@@ -219,7 +196,7 @@ func (s *InstallService) persistInstall(ctx context.Context, wsID, agentID, inst
 	inst, err := qtx.UpsertChannelInstallation(ctx, db.UpsertChannelInstallationParams{
 		WorkspaceID:     wsID,
 		AgentID:         agentID,
-		ChannelType:     string(TypeWeTalk),
+		ChannelType:     string(typeWeTalk),
 		Config:          configJSON,
 		InstallerUserID: installerID,
 	})
@@ -238,7 +215,7 @@ func (s *InstallService) persistInstall(ctx context.Context, wsID, agentID, inst
 
 func (s *InstallService) liveOwnerConflictErr(ctx context.Context, requestingWorkspaceID pgtype.UUID, appID string) error {
 	owner, err := s.q.GetChannelInstallationOwnerByAppID(ctx, db.GetChannelInstallationOwnerByAppIDParams{
-		ChannelType: string(TypeWeTalk),
+		ChannelType: string(typeWeTalk),
 		AppID:       appID,
 	})
 	if err != nil {
@@ -258,7 +235,7 @@ func (s *InstallService) liveOwnerConflictErr(ctx context.Context, requestingWor
 func (s *InstallService) ListByWorkspace(ctx context.Context, wsID pgtype.UUID) ([]db.ChannelInstallation, error) {
 	return s.q.ListChannelInstallationsByWorkspace(ctx, db.ListChannelInstallationsByWorkspaceParams{
 		WorkspaceID: wsID,
-		ChannelType: string(TypeWeTalk),
+		ChannelType: string(typeWeTalk),
 	})
 }
 
@@ -267,7 +244,7 @@ func (s *InstallService) GetInWorkspace(ctx context.Context, id, wsID pgtype.UUI
 	inst, err := s.q.GetChannelInstallationInWorkspace(ctx, db.GetChannelInstallationInWorkspaceParams{
 		ID:          id,
 		WorkspaceID: wsID,
-		ChannelType: string(TypeWeTalk),
+		ChannelType: string(typeWeTalk),
 	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {

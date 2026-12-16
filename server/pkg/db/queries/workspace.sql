@@ -202,6 +202,9 @@ cleared_dingtalk_bot_identity AS (
 cleared_dingtalk_group_routes AS (
     DELETE FROM dingtalk_group_route WHERE workspace_id = $1
 ),
+cleared_wetalk_discussion_issue_bindings AS (
+    DELETE FROM wetalk_discussion_issue_binding WHERE installation_id IN (SELECT id FROM ws_installations)
+),
 cleared_audit AS (
     -- Purge, don't detach: the workspace is gone and channel_inbound_audit has no
     -- workspace_id and no reaper, so a detached (NULL) row would be permanently

@@ -4,15 +4,16 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"log/slog"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/multica-ai/multica/server/internal/integrations/wetalk"
+	"github.com/multica-ai/multica/server/internal/projectaccess"
 	"github.com/multica-ai/multica/server/internal/service"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 	"github.com/multica-ai/multica/server/pkg/dbid"
@@ -232,21 +233,65 @@ type wetalkIssueDispatcher struct {
 	h *Handler
 }
 
-func (d *wetalkIssueDispatcher) FindIssueByNumber(ctx context.Context, workspaceID pgtype.UUID, number int32) (db.Issue, error) {
-	return d.h.Queries.GetIssueByNumber(ctx, db.GetIssueByNumberParams{
+func (d *wetalkIssueDispatcher) resolveInstallerAccess(ctx context.Context, workspaceID, installerUserID pgtype.UUID) (projectaccess.Hidden, error) {
+	member, err := d.h.Queries.GetMemberByUserAndWorkspace(ctx, db.GetMemberByUserAndWorkspaceParams{
+		UserID:      installerUserID,
+		WorkspaceID: workspaceID,
+	})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return projectaccess.Hidden{}, wetalk.ErrAccessDenied
+		}
+		return projectaccess.Hidden{}, err
+	}
+	if projectaccess.IsGuestRole(member.Role) {
+		return projectaccess.Hidden{}, wetalk.ErrAccessDenied
+	}
+	return projectaccess.ForMember(ctx, d.h.Queries, member)
+}
+
+func (d *wetalkIssueDispatcher) FindIssueByNumber(ctx context.Context, workspaceID, actorUserID pgtype.UUID, number int32) (db.Issue, error) {
+	hidden, err := d.resolveInstallerAccess(ctx, workspaceID, actorUserID)
+	if err != nil {
+		return db.Issue{}, err
+	}
+	issue, err := d.h.Queries.GetIssueByNumber(ctx, db.GetIssueByNumberParams{
 		WorkspaceID: workspaceID,
 		Number:      number,
 	})
+	if err != nil {
+		return db.Issue{}, err
+	}
+	if !hidden.CanSeeProject(issue.ProjectID) {
+		// Mirror requireProjectVisible: a private issue the installer cannot
+		// see must be indistinguishable from one that does not exist.
+		return db.Issue{}, pgx.ErrNoRows
+	}
+	return issue, nil
 }
 
-func (d *wetalkIssueDispatcher) GetIssueInWorkspace(ctx context.Context, issueID, workspaceID pgtype.UUID) (db.Issue, error) {
-	return d.h.Queries.GetIssueInWorkspace(ctx, db.GetIssueInWorkspaceParams{
+func (d *wetalkIssueDispatcher) GetIssueInWorkspace(ctx context.Context, issueID, workspaceID, actorUserID pgtype.UUID) (db.Issue, error) {
+	hidden, err := d.resolveInstallerAccess(ctx, workspaceID, actorUserID)
+	if err != nil {
+		return db.Issue{}, err
+	}
+	issue, err := d.h.Queries.GetIssueInWorkspace(ctx, db.GetIssueInWorkspaceParams{
 		ID:          issueID,
 		WorkspaceID: workspaceID,
 	})
+	if err != nil {
+		return db.Issue{}, err
+	}
+	if !hidden.CanSeeProject(issue.ProjectID) {
+		return db.Issue{}, wetalk.ErrAccessDenied
+	}
+	return issue, nil
 }
 
 func (d *wetalkIssueDispatcher) CreateHiddenWeTalkIssue(ctx context.Context, p wetalk.CreateHiddenIssueParams) (db.Issue, error) {
+	if _, err := d.resolveInstallerAccess(ctx, p.WorkspaceID, p.CreatorUserID); err != nil {
+		return db.Issue{}, err
+	}
 	res, err := d.h.IssueService.Create(ctx, service.IssueCreateParams{
 		WorkspaceID:    p.WorkspaceID,
 		Title:          p.Title,
@@ -266,17 +311,6 @@ func (d *wetalkIssueDispatcher) CreateHiddenWeTalkIssue(ctx context.Context, p w
 	if err != nil {
 		return db.Issue{}, err
 	}
-	// Best-effort unsubscribe installer so the hidden backing issue never
-	// accumulates human subscriptions (CreateInboxItem also suppresses all
-	// member inbox items for origin_type = 'wetalk_chat').
-	if err := d.h.Queries.RemoveIssueSubscriber(ctx, db.RemoveIssueSubscriberParams{
-		IssueID:  res.Issue.ID,
-		UserType: "member",
-		UserID:   p.CreatorUserID,
-	}); err != nil {
-		slog.WarnContext(ctx, "wetalk: unsubscribe installer from hidden issue failed",
-			"issue_id", uuidToString(res.Issue.ID), "error", err)
-	}
 	return res.Issue, nil
 }
 
@@ -285,7 +319,21 @@ func (d *wetalkIssueDispatcher) CreateIssueComment(ctx context.Context, p wetalk
 	if content == "" {
 		return db.Comment{}, errors.New("wetalk: comment content is empty")
 	}
-	created, err := d.h.Queries.CreateComment(ctx, db.CreateCommentParams{
+	hidden, err := d.resolveInstallerAccess(ctx, p.Issue.WorkspaceID, p.AuthorUserID)
+	if err != nil {
+		return db.Comment{}, err
+	}
+	if !hidden.CanSeeProject(p.Issue.ProjectID) {
+		return db.Comment{}, wetalk.ErrAccessDenied
+	}
+	authorID := uuidToString(p.AuthorUserID)
+	wakeupCtx := context.WithValue(ctx, wakeupActorKey{}, wakeupActor{kind: "member", id: authorID})
+	tx, err := d.h.beginWakeupWrite(wakeupCtx)
+	if err != nil {
+		return db.Comment{}, err
+	}
+	defer tx.Rollback(ctx)
+	created, err := d.h.Queries.WithTx(tx).CreateComment(ctx, db.CreateCommentParams{
 		ID:          dbid.NewV7(),
 		IssueID:     p.Issue.ID,
 		WorkspaceID: p.Issue.WorkspaceID,
@@ -297,7 +345,9 @@ func (d *wetalkIssueDispatcher) CreateIssueComment(ctx context.Context, p wetalk
 	if err != nil {
 		return db.Comment{}, err
 	}
-	authorID := uuidToString(p.AuthorUserID)
+	if err := tx.Commit(ctx); err != nil {
+		return db.Comment{}, err
+	}
 	d.h.publishAndTriggerComment(
 		ctx,
 		p.Issue,

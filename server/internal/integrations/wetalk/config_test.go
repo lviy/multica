@@ -22,14 +22,14 @@ func TestConfigSecretboxRoundTrip(t *testing.T) {
 	cfg.AllowedSenderVIDs = []string{" 2199025088954 "}
 	const apiKey = "oden_ak_test_secret"
 
-	raw, err := EncodeConfig(cfg, "  "+apiKey+"  ", box)
+	raw, err := encodeConfig(cfg, "  "+apiKey+"  ", box)
 	if err != nil {
-		t.Fatalf("EncodeConfig: %v", err)
+		t.Fatalf("encodeConfig: %v", err)
 	}
 	if bytes.Contains(raw, []byte(apiKey)) {
 		t.Fatal("stored config contains the plaintext API key")
 	}
-	var stored InstallConfig
+	var stored installConfig
 	if err := json.Unmarshal(raw, &stored); err != nil {
 		t.Fatalf("decode stored JSON: %v", err)
 	}
@@ -40,9 +40,9 @@ func TestConfigSecretboxRoundTrip(t *testing.T) {
 		t.Fatalf("api_key_encrypted is not base64: %v", err)
 	}
 
-	credentials, err := DecodeCredentials(raw, box)
+	credentials, err := decodeCredentials(raw, box)
 	if err != nil {
-		t.Fatalf("DecodeCredentials: %v", err)
+		t.Fatalf("decodeCredentials: %v", err)
 	}
 	if credentials.APIKey != apiKey {
 		t.Fatalf("API key = %q, want %q", credentials.APIKey, apiKey)
@@ -59,7 +59,7 @@ func TestConfigSecretboxRoundTrip(t *testing.T) {
 	if !reflect.DeepEqual(credentials.ProjectIDs, []string{"project-1"}) ||
 		!reflect.DeepEqual(credentials.DocIDs, []string{"doc-1"}) ||
 		!reflect.DeepEqual(credentials.AllowedSenderVIDs, []string{"2199025088954"}) {
-		t.Errorf("normalized IDs were not preserved: %+v", credentials.InstallConfig)
+		t.Errorf("normalized IDs were not preserved: %+v", credentials.installConfig)
 	}
 	if !credentials.ReplyBack {
 		t.Error("ReplyBack was not preserved")
@@ -68,11 +68,11 @@ func TestConfigSecretboxRoundTrip(t *testing.T) {
 
 func TestDecodePublicConfigOmitsSecrets(t *testing.T) {
 	box := newConfigTestBox(t)
-	raw, err := EncodeConfig(validInstallConfig(), "oden_ak_test_secret", box)
+	raw, err := encodeConfig(validInstallConfig(), "oden_ak_test_secret", box)
 	if err != nil {
-		t.Fatalf("EncodeConfig: %v", err)
+		t.Fatalf("encodeConfig: %v", err)
 	}
-	var stored InstallConfig
+	var stored installConfig
 	if err := json.Unmarshal(raw, &stored); err != nil {
 		t.Fatal(err)
 	}
@@ -104,39 +104,39 @@ func TestEncodeConfigValidation(t *testing.T) {
 	box := newConfigTestBox(t)
 	tests := []struct {
 		name   string
-		mutate func(*InstallConfig)
+		mutate func(*installConfig)
 	}{
-		{name: "missing app id", mutate: func(c *InstallConfig) { c.AppID = " " }},
-		{name: "missing server URL", mutate: func(c *InstallConfig) { c.ServerURL = "" }},
-		{name: "relative server URL", mutate: func(c *InstallConfig) { c.ServerURL = "/oden" }},
-		{name: "non-http server URL", mutate: func(c *InstallConfig) { c.ServerURL = "ftp://example.com/oden" }},
-		{name: "server URL without host", mutate: func(c *InstallConfig) { c.ServerURL = "https:///oden" }},
-		{name: "no subscription target", mutate: func(c *InstallConfig) { c.ProjectIDs = nil; c.DocIDs = nil }},
-		{name: "blank project ID", mutate: func(c *InstallConfig) { c.ProjectIDs = []string{" "} }},
-		{name: "blank doc ID", mutate: func(c *InstallConfig) { c.DocIDs = []string{"doc-1", ""} }},
-		{name: "too many doc IDs", mutate: func(c *InstallConfig) {
+		{name: "missing app id", mutate: func(c *installConfig) { c.AppID = " " }},
+		{name: "missing server URL", mutate: func(c *installConfig) { c.ServerURL = "" }},
+		{name: "relative server URL", mutate: func(c *installConfig) { c.ServerURL = "/oden" }},
+		{name: "non-http server URL", mutate: func(c *installConfig) { c.ServerURL = "ftp://example.com/oden" }},
+		{name: "server URL without host", mutate: func(c *installConfig) { c.ServerURL = "https:///oden" }},
+		{name: "no subscription target", mutate: func(c *installConfig) { c.ProjectIDs = nil; c.DocIDs = nil }},
+		{name: "blank project ID", mutate: func(c *installConfig) { c.ProjectIDs = []string{" "} }},
+		{name: "blank doc ID", mutate: func(c *installConfig) { c.DocIDs = []string{"doc-1", ""} }},
+		{name: "too many doc IDs", mutate: func(c *installConfig) {
 			c.DocIDs = make([]string, maxSubscriptionDocIDs+1)
 			for i := range c.DocIDs {
 				c.DocIDs[i] = "doc"
 			}
 		}},
-		{name: "missing sender allowlist", mutate: func(c *InstallConfig) { c.AllowedSenderVIDs = nil }},
-		{name: "blank sender VID", mutate: func(c *InstallConfig) { c.AllowedSenderVIDs = []string{"vid-1", " "} }},
+		{name: "missing sender allowlist", mutate: func(c *installConfig) { c.AllowedSenderVIDs = nil }},
+		{name: "blank sender VID", mutate: func(c *installConfig) { c.AllowedSenderVIDs = []string{"vid-1", " "} }},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := validInstallConfig()
 			tc.mutate(&cfg)
-			if _, err := EncodeConfig(cfg, "api-key", box); err == nil {
-				t.Fatal("EncodeConfig succeeded, want validation error")
+			if _, err := encodeConfig(cfg, "api-key", box); err == nil {
+				t.Fatal("encodeConfig succeeded, want validation error")
 			}
 		})
 	}
 
-	if _, err := EncodeConfig(validInstallConfig(), " ", box); err == nil {
+	if _, err := encodeConfig(validInstallConfig(), " ", box); err == nil {
 		t.Fatal("empty API key was accepted")
 	}
-	if _, err := EncodeConfig(validInstallConfig(), "api-key", nil); err == nil {
+	if _, err := encodeConfig(validInstallConfig(), "api-key", nil); err == nil {
 		t.Fatal("nil secretbox was accepted")
 	}
 }
@@ -149,13 +149,13 @@ func TestEncodeConfigAcceptsDocIDBoundary(t *testing.T) {
 		cfg.DocIDs[i] = "doc"
 	}
 	box := newConfigTestBox(t)
-	raw, err := EncodeConfig(cfg, "api-key", box)
+	raw, err := encodeConfig(cfg, "api-key", box)
 	if err != nil {
 		t.Fatalf("exactly %d doc IDs should be valid: %v", maxSubscriptionDocIDs, err)
 	}
-	credentials, err := DecodeCredentials(raw, box)
+	credentials, err := decodeCredentials(raw, box)
 	if err != nil {
-		t.Fatalf("DecodeCredentials: %v", err)
+		t.Fatalf("decodeCredentials: %v", err)
 	}
 	if len(credentials.DocIDs) != maxSubscriptionDocIDs {
 		t.Fatalf("decoded %d doc IDs, want %d", len(credentials.DocIDs), maxSubscriptionDocIDs)
@@ -165,7 +165,7 @@ func TestEncodeConfigAcceptsDocIDBoundary(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := DecodeCredentials(raw, otherBox); err == nil {
+	if _, err := decodeCredentials(raw, otherBox); err == nil {
 		t.Fatal("decrypting with a different key should fail")
 	}
 }
@@ -173,11 +173,11 @@ func TestEncodeConfigAcceptsDocIDBoundary(t *testing.T) {
 func TestDecodeCredentialsRejectsMalformedInput(t *testing.T) {
 	box := newConfigTestBox(t)
 	for _, raw := range []json.RawMessage{nil, json.RawMessage("not-json")} {
-		if _, err := DecodeCredentials(raw, box); err == nil {
-			t.Fatalf("DecodeCredentials(%q) succeeded", raw)
+		if _, err := decodeCredentials(raw, box); err == nil {
+			t.Fatalf("decodeCredentials(%q) succeeded", raw)
 		}
 	}
-	if _, err := DecodeCredentials(json.RawMessage(`{"app_id":"a"}`), box); err == nil {
+	if _, err := decodeCredentials(json.RawMessage(`{"app_id":"a"}`), box); err == nil {
 		t.Fatal("missing encrypted key was accepted")
 	}
 	cfg := validInstallConfig()
@@ -186,10 +186,10 @@ func TestDecodeCredentialsRejectsMalformedInput(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := DecodeCredentials(raw, box); err == nil {
+	if _, err := decodeCredentials(raw, box); err == nil {
 		t.Fatal("invalid base64 ciphertext was accepted")
 	}
-	if _, err := DecodeCredentials(raw, nil); err == nil {
+	if _, err := decodeCredentials(raw, nil); err == nil {
 		t.Fatal("nil secretbox was accepted")
 	}
 }
@@ -198,19 +198,19 @@ func TestIsSenderAllowed(t *testing.T) {
 	cfg := validInstallConfig()
 	cfg.AllowedSenderVIDs = []string{"vid-1", " vid-2 "}
 	for _, vid := range []string{"vid-1", "vid-2", " vid-1 "} {
-		if !cfg.IsSenderAllowed(vid) {
-			t.Errorf("IsSenderAllowed(%q) = false, want true", vid)
+		if !cfg.isSenderAllowed(vid) {
+			t.Errorf("isSenderAllowed(%q) = false, want true", vid)
 		}
 	}
 	for _, vid := range []string{"", " ", "vid-3", "VID-1"} {
-		if cfg.IsSenderAllowed(vid) {
-			t.Errorf("IsSenderAllowed(%q) = true, want false", vid)
+		if cfg.isSenderAllowed(vid) {
+			t.Errorf("isSenderAllowed(%q) = true, want false", vid)
 		}
 	}
 }
 
-func validInstallConfig() InstallConfig {
-	return InstallConfig{
+func validInstallConfig() installConfig {
+	return installConfig{
 		AppID:             "a_knot_b8b40eb670",
 		ServerURL:         "https://testweb.weread.qq.com/oden",
 		BotName:           "丑橘",
@@ -230,7 +230,7 @@ func newConfigTestBox(t *testing.T) *secretbox.Box {
 }
 
 func TestStoredConfigDoesNotContainPlaintextKeyField(t *testing.T) {
-	raw, err := EncodeConfig(validInstallConfig(), "api-key", newConfigTestBox(t))
+	raw, err := encodeConfig(validInstallConfig(), "api-key", newConfigTestBox(t))
 	if err != nil {
 		t.Fatal(err)
 	}

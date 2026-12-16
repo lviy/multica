@@ -497,6 +497,8 @@ type CreateInboxItemParams struct {
 // GetMemberByUserAndWorkspace), so it is sent nothing.
 // MUL-8472: a member outside a private project gets no notification about its
 // issues, whatever their workspace role. Only project members do.
+// WeTalk auto-created backing issues (origin_type = 'wetalk_chat') stay hidden
+// from human inboxes; replies flow back into the originating WeTalk discussion.
 func (q *Queries) CreateInboxItem(ctx context.Context, arg CreateInboxItemParams) (InboxItem, error) {
 	row := q.db.QueryRow(ctx, createInboxItem,
 		arg.WorkspaceID,

@@ -124,9 +124,9 @@ func TestInstallServiceRegisterDefaultsAllowlistAndNotifies(t *testing.T) {
 	if notifier.calls.Load() != 1 {
 		t.Fatalf("notifier calls = %d, want 1", notifier.calls.Load())
 	}
-	creds, err := DecodeCredentials(inst.Config, box)
+	creds, err := decodeCredentials(inst.Config, box)
 	if err != nil {
-		t.Fatalf("DecodeCredentials: %v", err)
+		t.Fatalf("decodeCredentials: %v", err)
 	}
 	if creds.APIKey != "oden_ak_live" {
 		t.Fatalf("decrypted APIKey = %q", creds.APIKey)

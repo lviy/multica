@@ -16,6 +16,11 @@ SELECT * FROM wetalk_discussion_issue_binding
 WHERE issue_id = $1
 ORDER BY updated_at DESC;
 
+-- name: ListWeTalkDiscussionIDsByInstallation :many
+SELECT discussion_id FROM wetalk_discussion_issue_binding
+WHERE installation_id = $1
+ORDER BY updated_at DESC;
+
 -- name: DeleteWeTalkDiscussionIssueBinding :exec
 DELETE FROM wetalk_discussion_issue_binding
 WHERE installation_id = $1

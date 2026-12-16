@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/multica-ai/multica/server/internal/events"
@@ -19,11 +20,32 @@ import (
 )
 
 type fakeOutboundStore struct {
-	bindings     []db.WetalkDiscussionIssueBinding
-	installation db.ChannelInstallation
-	issue        db.Issue
-	workspace    db.Workspace
-	agents       map[string]db.Agent
+	bindings       []db.WetalkDiscussionIssueBinding
+	installation   db.ChannelInstallation
+	issue          db.Issue
+	workspace      db.Workspace
+	agents         map[string]db.Agent
+	member         *db.Member
+	hiddenProjects []pgtype.UUID
+}
+
+func (f *fakeOutboundStore) GetMemberByUserAndWorkspace(_ context.Context, _ db.GetMemberByUserAndWorkspaceParams) (db.Member, error) {
+	if f.member == nil {
+		return db.Member{}, pgx.ErrNoRows
+	}
+	return *f.member, nil
+}
+
+func (f *fakeOutboundStore) ListHiddenProjectIDsForUser(_ context.Context, _ db.ListHiddenProjectIDsForUserParams) ([]pgtype.UUID, error) {
+	return f.hiddenProjects, nil
+}
+
+func (f *fakeOutboundStore) ListHiddenProjectIDsForGuest(_ context.Context, _ db.ListHiddenProjectIDsForGuestParams) ([]pgtype.UUID, error) {
+	return f.hiddenProjects, nil
+}
+
+func (f *fakeOutboundStore) ListPrivateProjectIDs(_ context.Context, _ pgtype.UUID) ([]pgtype.UUID, error) {
+	return f.hiddenProjects, nil
 }
 
 func (f *fakeOutboundStore) ListWeTalkDiscussionIssueBindingsByIssue(_ context.Context, _ pgtype.UUID) ([]db.WetalkDiscussionIssueBinding, error) {
@@ -49,11 +71,11 @@ func (f *fakeOutboundStore) GetAgent(_ context.Context, id pgtype.UUID) (db.Agen
 func TestOutboundPushesAgentReplyAndFiltersNonAgent(t *testing.T) {
 	box := newConfigTestBox(t)
 	var mu sync.Mutex
-	var received []WhiteboardPushRequest
+	var received []whiteboardPushRequest
 	pushedCh := make(chan struct{}, 4)
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var req WhiteboardPushRequest
+		var req whiteboardPushRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			t.Errorf("decode push: %v", err)
 		}
@@ -69,7 +91,7 @@ func TestOutboundPushesAgentReplyAndFiltersNonAgent(t *testing.T) {
 	cfg := validInstallConfig()
 	cfg.ServerURL = server.URL
 	cfg.ReplyBack = true
-	rawCfg, err := EncodeConfig(cfg, "oden_ak_secret", box)
+	rawCfg, err := encodeConfig(cfg, "oden_ak_secret", box)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -78,6 +100,7 @@ func TestOutboundPushesAgentReplyAndFiltersNonAgent(t *testing.T) {
 	instID := util.MustParseUUID("22222222-2222-4222-8222-222222222222")
 	tutuID := util.MustParseUUID("33333333-3333-4333-8333-333333333333")
 	andaID := util.MustParseUUID("44444444-4444-4444-8444-444444444444")
+	installerID := util.MustParseUUID("55555555-5555-4555-8555-555555555555")
 	issueID := util.MustParseUUID("66666666-6666-4666-8666-666666666543")
 
 	store := &fakeOutboundStore{
@@ -85,12 +108,13 @@ func TestOutboundPushesAgentReplyAndFiltersNonAgent(t *testing.T) {
 			{InstallationID: instID, DiscussionID: "doc-1", IssueID: issueID},
 		},
 		installation: db.ChannelInstallation{
-			ID:          instID,
-			WorkspaceID: wsID,
-			AgentID:     tutuID,
-			ChannelType: string(TypeWeTalk),
-			Status:      "active",
-			Config:      rawCfg,
+			ID:              instID,
+			WorkspaceID:     wsID,
+			AgentID:         tutuID,
+			InstallerUserID: installerID,
+			ChannelType:     string(typeWeTalk),
+			Status:          "active",
+			Config:          rawCfg,
 		},
 		issue:     db.Issue{ID: issueID, WorkspaceID: wsID, Number: 543},
 		workspace: db.Workspace{ID: wsID, Slug: "lviylab", IssuePrefix: "LVIY"},
@@ -98,6 +122,7 @@ func TestOutboundPushesAgentReplyAndFiltersNonAgent(t *testing.T) {
 			util.UUIDToString(tutuID): {ID: tutuID, Name: "兔兔"},
 			util.UUIDToString(andaID): {ID: andaID, Name: "安达"},
 		},
+		member: &db.Member{WorkspaceID: wsID, UserID: installerID, Role: "member"},
 	}
 
 	var recordedID string
@@ -111,7 +136,7 @@ func TestOutboundPushesAgentReplyAndFiltersNonAgent(t *testing.T) {
 		default:
 		}
 	}, nil)
-	defer outbound.Close()
+	defer outbound.WaitWithTimeout(5 * time.Second)
 
 	bus := events.New()
 	outbound.Register(bus)
@@ -168,7 +193,9 @@ func TestOutboundPushesAgentReplyAndFiltersNonAgent(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for outbound push")
 	}
-	outbound.Close()
+	if !outbound.WaitWithTimeout(5 * time.Second) {
+		t.Fatal("outbound.WaitWithTimeout timed out")
+	}
 
 	mu.Lock()
 	defer mu.Unlock()
@@ -202,7 +229,7 @@ func TestOutboundSilentWhenReplyBackDisabled(t *testing.T) {
 	cfg := validInstallConfig()
 	cfg.ServerURL = server.URL
 	cfg.ReplyBack = false
-	rawCfg, err := EncodeConfig(cfg, "oden_ak_secret", box)
+	rawCfg, err := encodeConfig(cfg, "oden_ak_secret", box)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -217,16 +244,18 @@ func TestOutboundSilentWhenReplyBackDisabled(t *testing.T) {
 			{InstallationID: instID, DiscussionID: "doc-1", IssueID: issueID},
 		},
 		installation: db.ChannelInstallation{
-			ID:          instID,
-			WorkspaceID: wsID,
-			AgentID:     tutuID,
-			ChannelType: string(TypeWeTalk),
-			Status:      "active",
-			Config:      rawCfg,
+			ID:              instID,
+			WorkspaceID:     wsID,
+			AgentID:         tutuID,
+			InstallerUserID: util.MustParseUUID("55555555-5555-4555-8555-555555555555"),
+			ChannelType:     string(typeWeTalk),
+			Status:          "active",
+			Config:          rawCfg,
 		},
 		issue:     db.Issue{ID: issueID, WorkspaceID: wsID, Number: 543},
 		workspace: db.Workspace{ID: wsID, Slug: "lviylab", IssuePrefix: "LVIY"},
 		agents:    map[string]db.Agent{},
+		member:    &db.Member{WorkspaceID: wsID, UserID: util.MustParseUUID("55555555-5555-4555-8555-555555555555"), Role: "member"},
 	}
 
 	outbound := NewOutbound(store, box, "", server.Client(), nil, nil)
@@ -244,9 +273,91 @@ func TestOutboundSilentWhenReplyBackDisabled(t *testing.T) {
 			},
 		},
 	})
-	outbound.Close()
+	if !outbound.WaitWithTimeout(5 * time.Second) {
+		t.Fatal("outbound.WaitWithTimeout timed out")
+	}
 
 	if pushed {
 		t.Fatal("outbound pushed despite reply_back=false")
+	}
+}
+
+func TestOutboundSuppressesReplyWhenInstallerLacksAccess(t *testing.T) {
+	box := newConfigTestBox(t)
+	wsID := util.MustParseUUID("11111111-1111-4111-8111-111111111111")
+	instID := util.MustParseUUID("22222222-2222-4222-8222-222222222222")
+	tutuID := util.MustParseUUID("33333333-3333-4333-8333-333333333333")
+	installerID := util.MustParseUUID("55555555-5555-4555-8555-555555555555")
+	privateProjID := util.MustParseUUID("77777777-7777-4777-8777-777777777777")
+	issueID := util.MustParseUUID("66666666-6666-4666-8666-666666666543")
+
+	for _, tc := range []struct {
+		name           string
+		member         *db.Member
+		hiddenProjects []pgtype.UUID
+		issueProjectID pgtype.UUID
+	}{
+		{name: "removed member", member: nil},
+		{name: "downgraded guest", member: &db.Member{WorkspaceID: wsID, UserID: installerID, Role: "guest"}},
+		{name: "private project hidden from member", member: &db.Member{WorkspaceID: wsID, UserID: installerID, Role: "owner"}, hiddenProjects: []pgtype.UUID{privateProjID}, issueProjectID: privateProjID},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pushed := false
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				pushed = true
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer server.Close()
+
+			cfg := validInstallConfig()
+			cfg.ServerURL = server.URL
+			cfg.ReplyBack = true
+			rawCfg, err := encodeConfig(cfg, "oden_ak_secret", box)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			store := &fakeOutboundStore{
+				bindings: []db.WetalkDiscussionIssueBinding{
+					{InstallationID: instID, DiscussionID: "doc-1", IssueID: issueID},
+				},
+				installation: db.ChannelInstallation{
+					ID:              instID,
+					WorkspaceID:     wsID,
+					AgentID:         tutuID,
+					InstallerUserID: installerID,
+					ChannelType:     string(typeWeTalk),
+					Status:          "active",
+					Config:          rawCfg,
+				},
+				issue:          db.Issue{ID: issueID, WorkspaceID: wsID, ProjectID: tc.issueProjectID, Number: 543},
+				workspace:      db.Workspace{ID: wsID, Slug: "lviylab", IssuePrefix: "LVIY"},
+				agents:         map[string]db.Agent{},
+				member:         tc.member,
+				hiddenProjects: tc.hiddenProjects,
+			}
+
+			outbound := NewOutbound(store, box, "", server.Client(), nil, nil)
+			bus := events.New()
+			outbound.Register(bus)
+			bus.Publish(events.Event{
+				Type: protocol.EventCommentCreated,
+				Payload: map[string]any{
+					"comment": map[string]any{
+						"issue_id":    util.UUIDToString(issueID),
+						"author_type": "agent",
+						"author_id":   util.UUIDToString(tutuID),
+						"content":     "secret reply",
+						"type":        "comment",
+					},
+				},
+			})
+			if !outbound.WaitWithTimeout(5 * time.Second) {
+				t.Fatal("WaitWithTimeout timed out")
+			}
+			if pushed {
+				t.Fatalf("outbound leaked reply for case %q", tc.name)
+			}
+		})
 	}
 }

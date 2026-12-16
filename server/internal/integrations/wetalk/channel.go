@@ -28,13 +28,17 @@ type ChannelDeps struct {
 	// StreamHTTPClient is used for long-lived SSE streams and MUST NOT set a
 	// short total Timeout. Nil defaults to &http.Client{Timeout: 0}.
 	StreamHTTPClient *http.Client
-	Logger           *slog.Logger
+	// StreamIdleTimeout bounds how long an SSE stream may go without receiving
+	// any line or heartbeat comment before being torn down for reconnect.
+	// Zero uses defaultStreamIdleTimeout (90s).
+	StreamIdleTimeout time.Duration
+	Logger            *slog.Logger
 }
 
 // RegisterWeTalk registers the WeTalk channel Factory on reg so engine.Supervisor
 // manages leases, hot reloads, and reconnect backoff per active installation.
 func RegisterWeTalk(reg *channel.Registry, deps ChannelDeps) {
-	reg.Register(TypeWeTalk, newWeTalkFactory(deps))
+	reg.Register(typeWeTalk, newWeTalkFactory(deps))
 }
 
 func newWeTalkFactory(deps ChannelDeps) channel.Factory {
@@ -50,6 +54,10 @@ func newWeTalkFactory(deps ChannelDeps) channel.Factory {
 	if streamHTTP == nil {
 		streamHTTP = &http.Client{}
 	}
+	idleTimeout := deps.StreamIdleTimeout
+	if idleTimeout <= 0 {
+		idleTimeout = defaultStreamIdleTimeout
+	}
 	// Shared across Supervisor reconnects so lastSeenMs survives channel rebuilds.
 	tracker := newLastSeenTracker()
 
@@ -60,15 +68,17 @@ func newWeTalkFactory(deps ChannelDeps) channel.Factory {
 		if deps.Inbound == nil {
 			return nil, errors.New("wetalk: inbound processor is required")
 		}
-		creds, err := DecodeCredentials(cfg.Raw, deps.Box)
+		creds, err := decodeCredentials(cfg.Raw, deps.Box)
 		if err != nil {
 			return nil, err
 		}
+		streamClient := newClient(creds.ServerURL, creds.APIKey, streamHTTP)
+		streamClient.streamIdleTimeout = idleTimeout
 		return &wetalkChannel{
 			installationID: cfg.ID,
 			creds:          creds,
-			apiClient:      NewClient(creds.ServerURL, creds.APIKey, apiHTTP),
-			streamClient:   NewClient(creds.ServerURL, creds.APIKey, streamHTTP),
+			apiClient:      newClient(creds.ServerURL, creds.APIKey, apiHTTP),
+			streamClient:   streamClient,
 			inbound:        deps.Inbound,
 			lastSeen:       tracker,
 			logger:         logger,
@@ -78,22 +88,22 @@ func newWeTalkFactory(deps ChannelDeps) channel.Factory {
 
 type wetalkChannel struct {
 	installationID pgtype.UUID
-	creds          Credentials
-	apiClient      *Client
-	streamClient   *Client
+	creds          credentials
+	apiClient      *client
+	streamClient   *client
 	inbound        *InboundProcessor
 	lastSeen       *lastSeenTracker
 	logger         *slog.Logger
 }
 
-func (c *wetalkChannel) Type() channel.Type { return TypeWeTalk }
+func (c *wetalkChannel) Type() channel.Type { return typeWeTalk }
 
 func (c *wetalkChannel) Capabilities() channel.Capability { return channel.CapText }
 
 func (c *wetalkChannel) Disconnect(context.Context) error { return nil }
 
 func (c *wetalkChannel) Send(ctx context.Context, out channel.OutboundMessage) (channel.SendResult, error) {
-	res, err := c.apiClient.PushWhiteboardMessage(ctx, WhiteboardPushRequest{
+	res, err := c.apiClient.pushWhiteboardMessage(ctx, whiteboardPushRequest{
 		AgentVID: c.creds.AppID,
 		DocID:    out.ChatID,
 		Content:  out.Text,
@@ -106,49 +116,88 @@ func (c *wetalkChannel) Send(ctx context.Context, out channel.OutboundMessage) (
 }
 
 // Connect opens parallel SSE streams for all configured projects and docIds.
-// Before streaming on a reconnect, it backfills missed messages using tracked
-// per-discussion lastSeenMs timestamps. If WeTalk returns ErrAuthRejected (e.g.
-// HTTP 200 + JSON 401), Connect parks on <-ctx.Done() rather than returning an
-// error so engine.Supervisor does not spin in a reconnect storm until
-// credentials rotate or the installation is revoked.
+// Once a stream receives its "subscribed" control frame, Connect triggers a
+// single catch-up pass for tracked discussions (closing any gap between
+// disconnect and re-subscribe; persistent dedup absorbs overlap).
+//
+// Global auth rejection (errAuthRejected / HTTP 401) cancels all sibling
+// streams and parks on <-ctx.Done() so engine.Supervisor does not spin in a
+// reconnect storm. Single-target 403 (errTargetForbidden) logs a warning and
+// isolates only that target; Connect parks only if every target is forbidden.
 func (c *wetalkChannel) Connect(ctx context.Context) error {
 	targets := c.subscribeTargets()
 	if len(targets) == 0 {
 		return errors.New("wetalk: no subscribe targets configured")
 	}
 
-	c.catchUp(ctx)
-	if ctx.Err() != nil {
-		return nil
-	}
+	// Capture existing lastSeen snapshot BEFORE seeding new discussions so a
+	// fresh cold start does not unnecessarily backfill historical messages,
+	// while a subsequent disconnect will backfill configured DocIDs and bound
+	// discussions from the time Connect first ran.
+	hadTracked := c.lastSeen.Snapshot(c.installationID)
+	c.seedInitialDiscussions(ctx, time.Now().UnixMilli())
 
 	streamCtx, streamCancel := context.WithCancel(ctx)
 	defer streamCancel()
 
-	errCh := make(chan error, len(targets))
+	type targetOutcome struct {
+		err       error
+		forbidden bool
+		authFail  bool
+	}
+	outcomes := make(chan targetOutcome, len(targets))
 	var wg sync.WaitGroup
+	var catchUpOnce sync.Once
+	triggerCatchUp := func() {
+		if len(hadTracked) == 0 {
+			return
+		}
+		catchUpOnce.Do(func() {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				c.catchUp(streamCtx)
+			}()
+		})
+	}
+
 	for _, target := range targets {
 		target := target
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			err := c.streamClient.SubscribeEvents(streamCtx, target, func(ev SSEEvent) error {
+			err := c.streamClient.subscribeEvents(streamCtx, target, triggerCatchUp, func(ev sseEvent) error {
 				if ev.Kind != "message" {
 					return nil
 				}
+				if err := c.inbound.handleMessage(streamCtx, c.installationID, c.creds, c.apiClient, ev.discussionMessage); err != nil {
+					return err
+				}
 				c.lastSeen.Update(c.installationID, ev.DocID, ev.Timestamp)
-				return c.inbound.handleMessage(streamCtx, c.installationID, c.creds, c.apiClient, ev.DiscussionMessage)
+				return nil
 			})
 			if err == nil && streamCtx.Err() == nil {
 				err = errors.New("wetalk: SSE stream closed by server")
 			}
-			errCh <- err
+			if errors.Is(err, errTargetForbidden) {
+				c.logger.WarnContext(ctx, "wetalk: SSE target forbidden; isolating target while keeping remaining streams active",
+					"installation_id", util.UUIDToString(c.installationID),
+					"project_id", target.ProjectID,
+					"doc_count", len(target.DocIDs),
+					"error", err)
+				outcomes <- targetOutcome{err: err, forbidden: true}
+				return
+			}
+			outcomes <- targetOutcome{
+				err:      err,
+				authFail: errors.Is(err, errAuthRejected),
+			}
 			streamCancel()
 		}()
 	}
 
 	wg.Wait()
-	close(errCh)
+	close(outcomes)
 
 	if ctx.Err() != nil {
 		return nil
@@ -156,19 +205,23 @@ func (c *wetalkChannel) Connect(ctx context.Context) error {
 
 	var firstErr error
 	authRejected := false
-	for err := range errCh {
-		if err == nil {
+	forbiddenCount := 0
+	for o := range outcomes {
+		if o.err == nil {
 			continue
 		}
 		if firstErr == nil {
-			firstErr = err
+			firstErr = o.err
 		}
-		if errors.Is(err, ErrAuthRejected) {
+		if o.authFail {
 			authRejected = true
+		}
+		if o.forbidden {
+			forbiddenCount++
 		}
 	}
 
-	if authRejected {
+	if authRejected || forbiddenCount == len(targets) {
 		c.logger.ErrorContext(ctx, "wetalk: SSE subscription rejected by WeTalk; parking until credentials rotate or installation is revoked",
 			"installation_id", util.UUIDToString(c.installationID),
 			"app_id", c.creds.AppID,
@@ -182,27 +235,38 @@ func (c *wetalkChannel) Connect(ctx context.Context) error {
 	return errors.New("wetalk: SSE stream exited unexpectedly")
 }
 
-func (c *wetalkChannel) subscribeTargets() []SubscribeTarget {
-	targets := make([]SubscribeTarget, 0, len(c.creds.ProjectIDs)+1)
+func (c *wetalkChannel) seedInitialDiscussions(ctx context.Context, nowMs int64) {
+	for _, docID := range c.creds.DocIDs {
+		c.lastSeen.SeedIfAbsent(c.installationID, docID, nowMs)
+	}
+	for _, docID := range c.inbound.listBoundDiscussions(ctx, c.installationID) {
+		c.lastSeen.SeedIfAbsent(c.installationID, docID, nowMs)
+	}
+}
+
+func (c *wetalkChannel) subscribeTargets() []subscribeTarget {
+	targets := make([]subscribeTarget, 0, len(c.creds.ProjectIDs)+1)
 	for _, pid := range c.creds.ProjectIDs {
-		targets = append(targets, SubscribeTarget{ProjectID: pid})
+		targets = append(targets, subscribeTarget{ProjectID: pid})
 	}
 	if len(c.creds.DocIDs) > 0 {
-		targets = append(targets, SubscribeTarget{DocIDs: c.creds.DocIDs})
+		targets = append(targets, subscribeTarget{DocIDs: c.creds.DocIDs})
 	}
 	return targets
 }
 
 // catchUp backfills messages since the last observed timestamp for discussions
 // tracked on this installation. Duplicate messages are absorbed by persistent
-// messageId dedup in InboundProcessor.
+// messageId dedup in InboundProcessor. On any message handling failure, cursor
+// advancement halts for that discussion so the failed message is retried on the
+// next reconnect rather than skipped.
 func (c *wetalkChannel) catchUp(ctx context.Context) {
 	snapshot := c.lastSeen.Snapshot(c.installationID)
 	for docID, sinceMs := range snapshot {
 		if ctx.Err() != nil {
 			return
 		}
-		msgs, err := c.apiClient.FetchMessagesSince(ctx, docID, sinceMs)
+		msgs, err := c.apiClient.fetchMessagesSince(ctx, docID, sinceMs)
 		if err != nil {
 			if ctx.Err() != nil {
 				return
@@ -221,14 +285,15 @@ func (c *wetalkChannel) catchUp(ctx context.Context) {
 			if m.DocID == "" {
 				m.DocID = docID
 			}
-			c.lastSeen.Update(c.installationID, m.DocID, m.Timestamp)
 			if err := c.inbound.handleMessage(ctx, c.installationID, c.creds, c.apiClient, m); err != nil {
-				c.logger.WarnContext(ctx, "wetalk: catch-up message handling failed",
+				c.logger.WarnContext(ctx, "wetalk: catch-up message handling failed; halting cursor advance for discussion",
 					"installation_id", util.UUIDToString(c.installationID),
 					"doc_id", m.DocID,
 					"message_id", m.MessageID,
 					"error", err)
+				break
 			}
+			c.lastSeen.Update(c.installationID, m.DocID, m.Timestamp)
 		}
 	}
 }
@@ -241,6 +306,23 @@ type lastSeenTracker struct {
 func newLastSeenTracker() *lastSeenTracker {
 	return &lastSeenTracker{
 		docs: make(map[string]map[string]int64),
+	}
+}
+
+func (t *lastSeenTracker) SeedIfAbsent(installationID pgtype.UUID, docID string, tsMs int64) {
+	if docID == "" || tsMs <= 0 {
+		return
+	}
+	key := util.UUIDToString(installationID)
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	byDoc, ok := t.docs[key]
+	if !ok {
+		byDoc = make(map[string]int64)
+		t.docs[key] = byDoc
+	}
+	if _, exists := byDoc[docID]; !exists {
+		byDoc[docID] = tsMs
 	}
 }
 

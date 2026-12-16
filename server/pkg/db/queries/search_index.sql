@@ -13,6 +13,7 @@ WITH ws AS (SELECT @workspace_id::uuid AS id, sqlc.narg('hidden_project_ids')::u
 visible_issue AS (
     SELECT i.id, i.title, i.description FROM issue i, ws
     WHERE i.workspace_id = ws.id
+      AND i.origin_type IS DISTINCT FROM 'wetalk_chat'
       AND (ws.hidden IS NULL OR NOT (COALESCE(i.project_id, '00000000-0000-0000-0000-000000000000'::uuid) = ANY(ws.hidden)))
 ),
 visible_comment AS (
@@ -41,13 +42,17 @@ SELECT pg_current_snapshot()::text AS snapshot;
 -- name: ListSearchIndexIssuesPage :many
 -- Pages by the unique (workspace_id, number) index.
 SELECT * FROM issue
-WHERE workspace_id = @workspace_id AND number > @after_number
+WHERE workspace_id = @workspace_id
+  AND number > @after_number
+  AND origin_type IS DISTINCT FROM 'wetalk_chat'
 ORDER BY number
 LIMIT @page_limit;
 
 -- name: ListSearchIndexIssuesByIDs :many
 SELECT * FROM issue
-WHERE workspace_id = @workspace_id AND id = ANY(@ids::uuid[]);
+WHERE workspace_id = @workspace_id
+  AND id = ANY(@ids::uuid[])
+  AND origin_type IS DISTINCT FROM 'wetalk_chat';
 
 -- name: ListSearchIndexCommentsByIssues :many
 SELECT id, issue_id, content, created_at
@@ -58,9 +63,14 @@ WHERE workspace_id = @workspace_id
 
 -- name: ListSearchIndexCommentsByIDs :many
 -- Tombstoned comments are returned so the caller can report them as deleted.
-SELECT id, issue_id, content, created_at, deleted_at
-FROM comment
-WHERE workspace_id = @workspace_id AND id = ANY(@ids::uuid[]);
+-- Comments on hidden wetalk_chat backing issues are omitted so they never leak
+-- into client-side local search indexes.
+SELECT c.id, c.issue_id, c.content, c.created_at, c.deleted_at
+FROM comment c
+JOIN issue i ON i.id = c.issue_id AND i.workspace_id = c.workspace_id
+WHERE c.workspace_id = @workspace_id
+  AND c.id = ANY(@ids::uuid[])
+  AND i.origin_type IS DISTINCT FROM 'wetalk_chat';
 
 -- name: ListSearchIndexProjects :many
 SELECT * FROM project

@@ -46,6 +46,7 @@ WITH ws AS (SELECT $1::uuid AS id, $2::uuid[] AS hidden),
 visible_issue AS (
     SELECT i.id, i.title, i.description FROM issue i, ws
     WHERE i.workspace_id = ws.id
+      AND i.origin_type IS DISTINCT FROM 'wetalk_chat'
       AND (ws.hidden IS NULL OR NOT (COALESCE(i.project_id, '00000000-0000-0000-0000-000000000000'::uuid) = ANY(ws.hidden)))
 ),
 visible_comment AS (
@@ -170,9 +171,12 @@ func (q *Queries) ListSearchIndexChanges(ctx context.Context, arg ListSearchInde
 }
 
 const listSearchIndexCommentsByIDs = `-- name: ListSearchIndexCommentsByIDs :many
-SELECT id, issue_id, content, created_at, deleted_at
-FROM comment
-WHERE workspace_id = $1 AND id = ANY($2::uuid[])
+SELECT c.id, c.issue_id, c.content, c.created_at, c.deleted_at
+FROM comment c
+JOIN issue i ON i.id = c.issue_id AND i.workspace_id = c.workspace_id
+WHERE c.workspace_id = $1
+  AND c.id = ANY($2::uuid[])
+  AND i.origin_type IS DISTINCT FROM 'wetalk_chat'
 `
 
 type ListSearchIndexCommentsByIDsParams struct {
@@ -189,6 +193,8 @@ type ListSearchIndexCommentsByIDsRow struct {
 }
 
 // Tombstoned comments are returned so the caller can report them as deleted.
+// Comments on hidden wetalk_chat backing issues are omitted so they never leak
+// into client-side local search indexes.
 func (q *Queries) ListSearchIndexCommentsByIDs(ctx context.Context, arg ListSearchIndexCommentsByIDsParams) ([]ListSearchIndexCommentsByIDsRow, error) {
 	rows, err := q.db.Query(ctx, listSearchIndexCommentsByIDs, arg.WorkspaceID, arg.Ids)
 	if err != nil {
@@ -262,7 +268,9 @@ func (q *Queries) ListSearchIndexCommentsByIssues(ctx context.Context, arg ListS
 
 const listSearchIndexIssuesByIDs = `-- name: ListSearchIndexIssuesByIDs :many
 SELECT id, workspace_id, title, description, status, priority, assignee_type, assignee_id, creator_type, creator_id, parent_issue_id, acceptance_criteria, context_refs, position, due_date, created_at, updated_at, number, project_id, origin_type, origin_id, first_executed_at, start_date, metadata, stage, properties, revision, last_activity_at, triage_state, duplicate_of_issue_id, requester_user_id, description_revision FROM issue
-WHERE workspace_id = $1 AND id = ANY($2::uuid[])
+WHERE workspace_id = $1
+  AND id = ANY($2::uuid[])
+  AND origin_type IS DISTINCT FROM 'wetalk_chat'
 `
 
 type ListSearchIndexIssuesByIDsParams struct {
@@ -325,7 +333,9 @@ func (q *Queries) ListSearchIndexIssuesByIDs(ctx context.Context, arg ListSearch
 
 const listSearchIndexIssuesPage = `-- name: ListSearchIndexIssuesPage :many
 SELECT id, workspace_id, title, description, status, priority, assignee_type, assignee_id, creator_type, creator_id, parent_issue_id, acceptance_criteria, context_refs, position, due_date, created_at, updated_at, number, project_id, origin_type, origin_id, first_executed_at, start_date, metadata, stage, properties, revision, last_activity_at, triage_state, duplicate_of_issue_id, requester_user_id, description_revision FROM issue
-WHERE workspace_id = $1 AND number > $2
+WHERE workspace_id = $1
+  AND number > $2
+  AND origin_type IS DISTINCT FROM 'wetalk_chat'
 ORDER BY number
 LIMIT $3
 `
