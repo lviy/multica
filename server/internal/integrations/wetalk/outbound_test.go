@@ -23,7 +23,6 @@ type fakeOutboundStore struct {
 	bindings       []db.WetalkDiscussionIssueBinding
 	installation   db.ChannelInstallation
 	issue          db.Issue
-	workspace      db.Workspace
 	agents         map[string]db.Agent
 	member         *db.Member
 	hiddenProjects []pgtype.UUID
@@ -58,10 +57,6 @@ func (f *fakeOutboundStore) GetChannelInstallation(_ context.Context, _ db.GetCh
 
 func (f *fakeOutboundStore) GetIssue(_ context.Context, _ pgtype.UUID) (db.Issue, error) {
 	return f.issue, nil
-}
-
-func (f *fakeOutboundStore) GetWorkspace(_ context.Context, _ pgtype.UUID) (db.Workspace, error) {
-	return f.workspace, nil
 }
 
 func (f *fakeOutboundStore) GetAgent(_ context.Context, id pgtype.UUID) (db.Agent, error) {
@@ -117,7 +112,6 @@ func TestOutboundPushesAgentReplyAndFiltersNonAgent(t *testing.T) {
 			Config:          rawCfg,
 		},
 		issue:     db.Issue{ID: issueID, WorkspaceID: wsID, Number: 543},
-		workspace: db.Workspace{ID: wsID, Slug: "lviylab", IssuePrefix: "LVIY"},
 		agents: map[string]db.Agent{
 			util.UUIDToString(tutuID): {ID: tutuID, Name: "兔兔"},
 			util.UUIDToString(andaID): {ID: andaID, Name: "安达"},
@@ -127,7 +121,7 @@ func TestOutboundPushesAgentReplyAndFiltersNonAgent(t *testing.T) {
 
 	var recordedID string
 	recordedCh := make(chan struct{}, 1)
-	outbound := NewOutbound(store, box, "https://multica.local", server.Client(), func(_ pgtype.UUID, msgID string) {
+	outbound := NewOutbound(store, box, server.Client(), func(_ pgtype.UUID, msgID string) {
 		mu.Lock()
 		recordedID = msgID
 		mu.Unlock()
@@ -209,8 +203,8 @@ func TestOutboundPushesAgentReplyAndFiltersNonAgent(t *testing.T) {
 	if !strings.HasPrefix(got.Content, "**[安达]**\n") {
 		t.Fatalf("expected non-default agent prefix: %q", got.Content[:min(40, len(got.Content))])
 	}
-	if !strings.Contains(got.Content, "…\n\n— LVIY-543 https://multica.local/lviylab/issues/66666666-6666-4666-8666-666666666543") {
-		t.Fatalf("expected truncated body and issue link, got tail: %q", got.Content[len(got.Content)-120:])
+	if !strings.HasSuffix(got.Content, "…") || strings.Contains(got.Content, "http") || strings.Contains(got.Content, "LVIY-543") {
+		t.Fatalf("expected truncated body without issue link/footer, got tail: %q", got.Content[len(got.Content)-120:])
 	}
 	if recordedID != "out-msg-1" {
 		t.Fatalf("recordedID = %q, want out-msg-1", recordedID)
@@ -252,13 +246,12 @@ func TestOutboundSilentWhenReplyBackDisabled(t *testing.T) {
 			Status:          "active",
 			Config:          rawCfg,
 		},
-		issue:     db.Issue{ID: issueID, WorkspaceID: wsID, Number: 543},
-		workspace: db.Workspace{ID: wsID, Slug: "lviylab", IssuePrefix: "LVIY"},
-		agents:    map[string]db.Agent{},
-		member:    &db.Member{WorkspaceID: wsID, UserID: util.MustParseUUID("55555555-5555-4555-8555-555555555555"), Role: "member"},
+		issue:  db.Issue{ID: issueID, WorkspaceID: wsID, Number: 543},
+		agents: map[string]db.Agent{},
+		member: &db.Member{WorkspaceID: wsID, UserID: util.MustParseUUID("55555555-5555-4555-8555-555555555555"), Role: "member"},
 	}
 
-	outbound := NewOutbound(store, box, "", server.Client(), nil, nil)
+	outbound := NewOutbound(store, box, server.Client(), nil, nil)
 	bus := events.New()
 	outbound.Register(bus)
 	bus.Publish(events.Event{
@@ -331,13 +324,12 @@ func TestOutboundSuppressesReplyWhenInstallerLacksAccess(t *testing.T) {
 					Config:          rawCfg,
 				},
 				issue:          db.Issue{ID: issueID, WorkspaceID: wsID, ProjectID: tc.issueProjectID, Number: 543},
-				workspace:      db.Workspace{ID: wsID, Slug: "lviylab", IssuePrefix: "LVIY"},
 				agents:         map[string]db.Agent{},
 				member:         tc.member,
 				hiddenProjects: tc.hiddenProjects,
 			}
 
-			outbound := NewOutbound(store, box, "", server.Client(), nil, nil)
+			outbound := NewOutbound(store, box, server.Client(), nil, nil)
 			bus := events.New()
 			outbound.Register(bus)
 			bus.Publish(events.Event{

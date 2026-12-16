@@ -35,7 +35,6 @@ type outboundStore interface {
 	ListWeTalkDiscussionIssueBindingsByIssue(ctx context.Context, issueID pgtype.UUID) ([]db.WetalkDiscussionIssueBinding, error)
 	GetChannelInstallation(ctx context.Context, arg db.GetChannelInstallationParams) (db.ChannelInstallation, error)
 	GetIssue(ctx context.Context, id pgtype.UUID) (db.Issue, error)
-	GetWorkspace(ctx context.Context, id pgtype.UUID) (db.Workspace, error)
 	GetAgent(ctx context.Context, id pgtype.UUID) (db.Agent, error)
 }
 
@@ -44,7 +43,6 @@ type outboundStore interface {
 type Outbound struct {
 	store          outboundStore
 	box            *secretbox.Box
-	appURL         string
 	httpClient     *http.Client
 	logger         *slog.Logger
 	onPushRecorded func(installationID pgtype.UUID, messageID string)
@@ -61,7 +59,6 @@ type Outbound struct {
 func NewOutbound(
 	store outboundStore,
 	box *secretbox.Box,
-	appURL string,
 	httpClient *http.Client,
 	onPushRecorded func(installationID pgtype.UUID, messageID string),
 	logger *slog.Logger,
@@ -76,7 +73,6 @@ func NewOutbound(
 	return &Outbound{
 		store:          store,
 		box:            box,
-		appURL:         strings.TrimRight(strings.TrimSpace(appURL), "/"),
 		httpClient:     httpClient,
 		logger:         logger,
 		onPushRecorded: onPushRecorded,
@@ -190,12 +186,6 @@ func (o *Outbound) deliver(ctx context.Context, issueID, authorAgentID pgtype.UU
 			"issue_id", util.UUIDToString(issueID), "error", err)
 		return
 	}
-	ws, err := o.store.GetWorkspace(ctx, issue.WorkspaceID)
-	if err != nil {
-		o.logger.WarnContext(ctx, "wetalk: load workspace for outbound comment failed",
-			"workspace_id", util.UUIDToString(issue.WorkspaceID), "error", err)
-		return
-	}
 
 	agentName := ""
 	if authorAgentID.Valid {
@@ -203,9 +193,6 @@ func (o *Outbound) deliver(ctx context.Context, issueID, authorAgentID pgtype.UU
 			agentName = strings.TrimSpace(ag.Name)
 		}
 	}
-
-	issueRef := formatIssueIdentifier(ws.IssuePrefix, issue.Number)
-	issueLink := issueURL(o.appURL, ws.Slug, issue.ID)
 
 	for _, binding := range bindings {
 		inst, err := o.store.GetChannelInstallation(ctx, db.GetChannelInstallationParams{
@@ -249,7 +236,7 @@ func (o *Outbound) deliver(ctx context.Context, issueID, authorAgentID pgtype.UU
 		if agentName != "" && authorAgentID != inst.AgentID {
 			prefixName = agentName
 		}
-		formatted := formatOutboundReply(prefixName, content, issueRef, issueLink)
+		formatted := formatOutboundReply(prefixName, content)
 
 		c := newClient(creds.ServerURL, creds.APIKey, o.httpClient)
 		res, err := c.pushWhiteboardMessage(ctx, whiteboardPushRequest{
@@ -292,26 +279,12 @@ func canInstallerAccessIssue(ctx context.Context, q projectaccess.Querier, works
 	return hidden.CanSeeProject(projectID), nil
 }
 
-func formatOutboundReply(agentName, content, issueRef, issueLink string) string {
+func formatOutboundReply(agentName, content string) string {
 	body := truncateRunes(strings.TrimSpace(content), maxOutboundBodyRunes)
-	var b strings.Builder
-	if agentName != "" {
-		fmt.Fprintf(&b, "**[%s]**\n", agentName)
+	if agentName == "" {
+		return body
 	}
-	b.WriteString(body)
-	if issueRef != "" || issueLink != "" {
-		b.WriteString("\n\n— ")
-		if issueRef != "" {
-			b.WriteString(issueRef)
-		}
-		if issueLink != "" {
-			if issueRef != "" {
-				b.WriteString(" ")
-			}
-			b.WriteString(issueLink)
-		}
-	}
-	return b.String()
+	return fmt.Sprintf("**[%s]**\n%s", agentName, body)
 }
 
 func extractCommentPayload(payload any) (commentEventPayload, bool) {

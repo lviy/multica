@@ -1381,7 +1381,7 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 	}
 
 	// WeTalk whiteboard-bot integration. Gated by MULTICA_WETALK_SECRET_KEY;
-	// when unset, handlers return 503/empty and no Factory or bus subscriber is
+	// when unset, handlers return 403/empty and no Factory or bus subscriber is
 	// registered. Active installations are driven by the shared
 	// engine.Supervisor via channel.Registry.
 	if wetalkKey, err := secretbox.LoadKey("MULTICA_WETALK_SECRET_KEY"); err == nil {
@@ -1389,9 +1389,8 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 		if err != nil {
 			slog.Error("wetalk: secretbox.New failed; wetalk integration disabled", "error", err)
 		} else {
-			wetalkAppURL := appURLFromEnv()
-			wetalkInbound := wetalk.NewInboundProcessor(queries, h.NewWeTalkIssueDispatcher(), wetalkAppURL, slog.Default())
-			wetalkOutbound := wetalk.NewOutbound(queries, box, wetalkAppURL, nil, wetalkInbound.RecordBotMessage, slog.Default())
+			wetalkInbound := wetalk.NewInboundProcessor(queries, h.NewWeTalkIssueDispatcher(), slog.Default())
+			wetalkOutbound := wetalk.NewOutbound(queries, box, nil, wetalkInbound.RecordBotMessage, slog.Default())
 			wetalkOutbound.Register(bus)
 			h.WeTalkOutbound = wetalkOutbound
 

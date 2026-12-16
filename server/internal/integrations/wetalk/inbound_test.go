@@ -264,7 +264,7 @@ func TestInboundBindUnbindAndExplicitRouting(t *testing.T) {
 	disp.addIssue(issue543)
 	disp.addIssue(issue999)
 	pusher := &fakeWhiteboardPusher{}
-	proc := NewInboundProcessor(store, disp, "https://multica.local", nil)
+	proc := NewInboundProcessor(store, disp, nil)
 	creds := testCreds()
 
 	// 1. Bare "bind 543" binds the discussion without creating a comment.
@@ -284,7 +284,7 @@ func TestInboundBindUnbindAndExplicitRouting(t *testing.T) {
 	if len(disp.comments) != 0 {
 		t.Fatalf("bare bind should not post comment, got %d", len(disp.comments))
 	}
-	if len(pusher.pushes) != 1 || !strings.Contains(pusher.pushes[0].Content, "LVIY-543") {
+	if len(pusher.pushes) != 1 || !strings.Contains(pusher.pushes[0].Content, "LVIY-543") || strings.Contains(pusher.pushes[0].Content, "http") {
 		t.Fatalf("unexpected bind ack: %+v", pusher.pushes)
 	}
 
@@ -304,6 +304,9 @@ func TestInboundBindUnbindAndExplicitRouting(t *testing.T) {
 	}
 	if !strings.Contains(disp.comments[0].Content, "mention://agent/33333333-3333-4333-8333-333333333333") {
 		t.Fatalf("comment missing default agent mention: %s", disp.comments[0].Content)
+	}
+	if len(pusher.pushes) != 2 || pusher.pushes[1].Content != "收到" {
+		t.Fatalf("expected simple 收到 ack on followup, got: %+v", pusher.pushes)
 	}
 
 	// 3. Explicit LVIY-999 overrides bound issue without overwriting group binding,
@@ -348,7 +351,7 @@ func TestInboundAutoCreatesHiddenIssueAndDedups(t *testing.T) {
 	store := newFakeInboundStore()
 	disp := newFakeIssueDispatcher()
 	pusher := &fakeWhiteboardPusher{}
-	proc := NewInboundProcessor(store, disp, "https://multica.local", nil)
+	proc := NewInboundProcessor(store, disp, nil)
 	creds := testCreds()
 
 	msg := discussionMessage{
@@ -369,8 +372,8 @@ func TestInboundAutoCreatesHiddenIssueAndDedups(t *testing.T) {
 	if len(disp.createdHidden) != 1 {
 		t.Fatalf("createdHidden = %d, want 1", len(disp.createdHidden))
 	}
-	if len(pusher.pushes) != 1 {
-		t.Fatalf("pushes = %d, want 1", len(pusher.pushes))
+	if len(pusher.pushes) != 1 || pusher.pushes[0].Content != "收到" {
+		t.Fatalf("pushes = %+v, want single 收到 ack", pusher.pushes)
 	}
 	if _, ok := store.bindings["doc-new"]; !ok {
 		t.Fatal("discussion was not bound to auto-created hidden issue")
@@ -396,7 +399,7 @@ func TestInboundSecurityAllowlistBotLoopAndErrorRelease(t *testing.T) {
 	store := newFakeInboundStore()
 	disp := newFakeIssueDispatcher()
 	pusher := &fakeWhiteboardPusher{}
-	proc := NewInboundProcessor(store, disp, "", nil)
+	proc := NewInboundProcessor(store, disp, nil)
 	creds := testCreds()
 
 	// Unauthorized sender is silently dropped without polluting dedup or pushing ack.
@@ -506,7 +509,7 @@ func TestInboundArchivedDefaultAgentRejectedCleanly(t *testing.T) {
 	store.agents = []db.Agent{store.agents[1]}
 	disp := newFakeIssueDispatcher()
 	pusher := &fakeWhiteboardPusher{}
-	proc := NewInboundProcessor(store, disp, "https://multica.local", nil)
+	proc := NewInboundProcessor(store, disp, nil)
 	creds := testCreds()
 
 	if err := proc.handleMessage(context.Background(), store.installation.ID, creds, pusher, discussionMessage{

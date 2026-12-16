@@ -91,7 +91,6 @@ type whiteboardPusher interface {
 type InboundProcessor struct {
 	store      inboundStore
 	dispatcher IssueDispatcher
-	appURL     string
 	logger     *slog.Logger
 
 	botMsgMu  sync.Mutex
@@ -99,14 +98,13 @@ type InboundProcessor struct {
 }
 
 // NewInboundProcessor builds an InboundProcessor.
-func NewInboundProcessor(store inboundStore, dispatcher IssueDispatcher, appURL string, logger *slog.Logger) *InboundProcessor {
+func NewInboundProcessor(store inboundStore, dispatcher IssueDispatcher, logger *slog.Logger) *InboundProcessor {
 	if logger == nil {
 		logger = slog.Default()
 	}
 	return &InboundProcessor{
 		store:      store,
 		dispatcher: dispatcher,
-		appURL:     strings.TrimRight(strings.TrimSpace(appURL), "/"),
 		logger:     logger,
 		botMsgIDs:  make(map[string]*recentMessageSet),
 	}
@@ -307,9 +305,6 @@ func (p *InboundProcessor) handleMessage(
 			markProcessed()
 			ack := fmt.Sprintf("已将本群绑定到 %s（%s）",
 				formatIssueIdentifier(ws.IssuePrefix, issue.Number), issue.Title)
-			if link := issueURL(p.appURL, ws.Slug, issue.ID); link != "" {
-				ack += "\n" + link
-			}
 			p.pushAck(ctx, installationID, creds, pusher, msg.DocID, ack)
 			return nil
 		}
@@ -406,12 +401,7 @@ func (p *InboundProcessor) handleMessage(
 	}
 	markProcessed()
 
-	ack := fmt.Sprintf("已派给 %s 处理（%s）",
-		targetAgent.DisplayName(), formatIssueIdentifier(ws.IssuePrefix, issue.Number))
-	if link := issueURL(p.appURL, ws.Slug, issue.ID); link != "" {
-		ack += "\n" + link
-	}
-	p.pushAck(ctx, installationID, creds, pusher, msg.DocID, ack)
+	p.pushAck(ctx, installationID, creds, pusher, msg.DocID, "收到")
 	return nil
 }
 
@@ -448,12 +438,7 @@ func (p *InboundProcessor) dispatchToExistingIssue(
 	}
 	markProcessed()
 
-	ack := fmt.Sprintf("已转交 %s 处理（%s）",
-		targetAgent.DisplayName(), formatIssueIdentifier(ws.IssuePrefix, issue.Number))
-	if link := issueURL(p.appURL, ws.Slug, issue.ID); link != "" {
-		ack += "\n" + link
-	}
-	p.pushAck(ctx, inst.ID, creds, pusher, msg.DocID, ack)
+	p.pushAck(ctx, inst.ID, creds, pusher, msg.DocID, "收到")
 	return nil
 }
 
@@ -499,17 +484,6 @@ func (p *InboundProcessor) isAddressedToBot(installationID pgtype.UUID, creds cr
 		return true
 	}
 	return false
-}
-
-func issueURL(appURL, workspaceSlug string, issueID pgtype.UUID) string {
-	if appURL == "" || !issueID.Valid {
-		return ""
-	}
-	slug := strings.TrimSpace(workspaceSlug)
-	if slug == "" {
-		return fmt.Sprintf("%s/issues/%s", appURL, util.UUIDToString(issueID))
-	}
-	return fmt.Sprintf("%s/%s/issues/%s", appURL, slug, util.UUIDToString(issueID))
 }
 
 func isBotAuthored(msg discussionMessage, botVID string) bool {

@@ -17,7 +17,7 @@ func TestChannelConnectMultiProjectCatchUpAndSend(t *testing.T) {
 	box := newConfigTestBox(t)
 	store := newFakeInboundStore()
 	disp := newFakeIssueDispatcher()
-	proc := NewInboundProcessor(store, disp, "https://multica.local", nil)
+	proc := NewInboundProcessor(store, disp, nil)
 
 	var sseCalls atomic.Int32
 	var catchUpCalls atomic.Int32
@@ -172,7 +172,7 @@ func TestChannelConnectMultiProjectCatchUpAndSend(t *testing.T) {
 func TestChannelConnectParksOnAuthRejectedWithoutStorm(t *testing.T) {
 	box := newConfigTestBox(t)
 	store := newFakeInboundStore()
-	proc := NewInboundProcessor(store, newFakeIssueDispatcher(), "", nil)
+	proc := NewInboundProcessor(store, newFakeIssueDispatcher(), nil)
 
 	var attempts atomic.Int32
 	rejected := make(chan struct{})
@@ -243,7 +243,7 @@ func TestChannelCatchUpHaltsCursorOnMessageFailure(t *testing.T) {
 	box := newConfigTestBox(t)
 	store := newFakeInboundStore()
 	disp := newFakeIssueDispatcher()
-	proc := NewInboundProcessor(store, disp, "https://multica.local", nil)
+	proc := NewInboundProcessor(store, disp, nil)
 
 	var fetchCalls atomic.Int32
 	var secondSince atomic.Int64
@@ -323,7 +323,7 @@ func TestChannelIsolatesSingleTarget403(t *testing.T) {
 	box := newConfigTestBox(t)
 	store := newFakeInboundStore()
 	disp := newFakeIssueDispatcher()
-	proc := NewInboundProcessor(store, disp, "https://multica.local", nil)
+	proc := NewInboundProcessor(store, disp, nil)
 
 	okDelivered := make(chan struct{}, 1)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
