@@ -479,6 +479,27 @@ func TestParseBindCommand(t *testing.T) {
 	}
 }
 
+func TestIsUnbindCommand(t *testing.T) {
+	cases := []struct {
+		in   string
+		want bool
+	}{
+		{"unbind", true},
+		{"/unbind", true},
+		{"UNBIND 568", true},
+		{"/unbind 568", true},
+		{"unbind LVIY-568", true},
+		{"/unbind lviy-568", true},
+		{"unbind 逻辑怎么改", false},
+		{"帮我 unbind 568", false},
+	}
+	for _, tc := range cases {
+		if got := isUnbindCommand(tc.in); got != tc.want {
+			t.Errorf("isUnbindCommand(%q) = %v, want %v", tc.in, got, tc.want)
+		}
+	}
+}
+
 func TestContainsBotNameMentionBoundariesAndPrefixCollision(t *testing.T) {
 	cases := []struct {
 		content string

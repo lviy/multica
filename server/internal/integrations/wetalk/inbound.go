@@ -264,7 +264,7 @@ func (p *InboundProcessor) handleMessage(
 
 	cleaned := stripBotMention(msg.Content, creds.BotName, creds.AppID)
 
-	// 1. Handle unbind command: "unbind" or "/unbind".
+	// 1. Handle unbind command: "unbind", "/unbind", "unbind 123", "/unbind LVIY-123".
 	if isUnbindCommand(cleaned) {
 		if err := p.store.DeleteWeTalkDiscussionIssueBinding(ctx, db.DeleteWeTalkDiscussionIssueBindingParams{
 			InstallationID: installationID,
@@ -576,7 +576,7 @@ func stripBotMention(content, botName, botVID string) string {
 }
 
 var (
-	reUnbindCommand = regexp.MustCompile(`(?i)^/?unbind\s*$`)
+	reUnbindCommand = regexp.MustCompile(`(?i)^/?unbind(?:\s+(?:[a-z][a-z0-9]*-)?\d+)?\s*$`)
 	reBindCommand   = regexp.MustCompile(`(?is)^/?bind\s+(?:([a-z][a-z0-9]*)-)?(\d+)(?:\s+(.*))?$`)
 )
 
