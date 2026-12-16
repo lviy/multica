@@ -60,15 +60,16 @@ type SubscribeTarget struct {
 
 // DiscussionMessage is the common message shape used by SSE and catch-up reads.
 type DiscussionMessage struct {
-	DocID      string   `json:"docId"`
-	MessageID  string   `json:"messageId"`
-	AuthorVID  string   `json:"authorVid"`
-	AuthorName string   `json:"authorName"`
-	Content    string   `json:"content"`
-	MsgKind    string   `json:"msgKind"`
-	Mentions   []string `json:"mentions"`
-	ReplyTo    string   `json:"replyTo"`
-	Timestamp  int64    `json:"timestamp"`
+	DocID            string   `json:"docId"`
+	MessageID        string   `json:"messageId"`
+	AuthorVID        string   `json:"authorVid"`
+	AuthorName       string   `json:"authorName"`
+	Content          string   `json:"content"`
+	MsgKind          string   `json:"msgKind"`
+	Mentions         []string `json:"mentions"`
+	ReplyTo          string   `json:"replyTo"`
+	ReplyToAuthorVID string   `json:"replyToAuthorVid,omitempty"`
+	Timestamp        int64    `json:"timestamp"`
 }
 
 // SSEEvent is an event-stream envelope. Message events populate the embedded
@@ -109,6 +110,7 @@ func (c *Client) ValidateSession(ctx context.Context) (SessionInfo, error) {
 	}
 	var payload struct {
 		SessionInfo
+		VID     string       `json:"vid"`
 		User    *SessionInfo `json:"user"`
 		Code    int          `json:"code"`
 		Message string       `json:"message"`
@@ -122,6 +124,9 @@ func (c *Client) ValidateSession(ctx context.Context) (SessionInfo, error) {
 	info := payload.SessionInfo
 	if payload.User != nil {
 		info = *payload.User
+	}
+	if info.ID == "" {
+		info.ID = firstNonEmpty(payload.VID, payload.SessionInfo.ID)
 	}
 	if info.ID == "" && info.EngName == "" && info.Name == "" {
 		return SessionInfo{}, errors.New("wetalk: session response has no current user")
@@ -155,6 +160,13 @@ func (c *Client) SubscribeEvents(ctx context.Context, target SubscribeTarget, on
 	}
 	defer func() { _ = resp.Body.Close() }()
 
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxStreamErrorSize))
+		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+			return fmt.Errorf("%w: HTTP %d", ErrAuthRejected, resp.StatusCode)
+		}
+		return fmt.Errorf("wetalk: subscribe events: HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
 	contentType := resp.Header.Get("Content-Type")
 	if !strings.Contains(strings.ToLower(contentType), "text/event-stream") {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxStreamErrorSize))
@@ -163,13 +175,6 @@ func (c *Client) SubscribeEvents(ctx context.Context, target SubscribeTarget, on
 			return fmt.Errorf("%w: HTTP %d returned Content-Type %q", ErrAuthRejected, resp.StatusCode, contentType)
 		}
 		return fmt.Errorf("%w: HTTP %d returned Content-Type %q: %s", ErrAuthRejected, resp.StatusCode, contentType, detail)
-	}
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxStreamErrorSize))
-		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-			return fmt.Errorf("%w: HTTP %d", ErrAuthRejected, resp.StatusCode)
-		}
-		return fmt.Errorf("wetalk: subscribe events: HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 
 	scanner := bufio.NewScanner(resp.Body)
@@ -180,9 +185,23 @@ func (c *Client) SubscribeEvents(ctx context.Context, target SubscribeTarget, on
 		if len(dataLines) == 0 || eventName == "subscribed" {
 			return nil
 		}
-		var event SSEEvent
-		if err := json.Unmarshal([]byte(strings.Join(dataLines, "\n")), &event); err != nil {
+		rawData := []byte(strings.Join(dataLines, "\n"))
+		var envelope struct {
+			Kind string `json:"kind"`
+		}
+		if err := json.Unmarshal(rawData, &envelope); err != nil {
 			return fmt.Errorf("wetalk: decode SSE event: %w", err)
+		}
+		msg, active, err := decodeDiscussionMessage(rawData, "", false)
+		if err != nil {
+			return fmt.Errorf("wetalk: decode SSE event: %w", err)
+		}
+		if !active {
+			return nil
+		}
+		event := SSEEvent{
+			Kind:              envelope.Kind,
+			DiscussionMessage: msg,
 		}
 		if event.Kind == "" {
 			event.Kind = eventName
@@ -244,21 +263,144 @@ func (c *Client) FetchMessagesSince(ctx context.Context, docID string, sinceMs i
 	if err != nil {
 		return nil, fmt.Errorf("wetalk: fetch messages: %w", err)
 	}
-	if len(bytes.TrimSpace(body)) == 0 {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 {
 		return nil, errors.New("wetalk: empty messages response")
 	}
 	var payload struct {
-		Messages []DiscussionMessage `json:"messages"`
-		Code     int                 `json:"code"`
-		Message  string              `json:"message"`
+		Messages []json.RawMessage `json:"messages"`
+		Code     int               `json:"code"`
+		Message  string            `json:"message"`
 	}
-	if err := json.Unmarshal(body, &payload); err != nil {
+	if err := json.Unmarshal(trimmed, &payload); err != nil {
 		return nil, fmt.Errorf("wetalk: decode messages response: %w", err)
 	}
 	if err := apiResponseError(payload.Code, payload.Message); err != nil {
 		return nil, err
 	}
-	return payload.Messages, nil
+	return decodeDiscussionMessages(payload.Messages, strings.TrimSpace(docID))
+}
+
+func decodeDiscussionMessages(raws []json.RawMessage, fallbackDocID string) ([]DiscussionMessage, error) {
+	out := make([]DiscussionMessage, 0, len(raws))
+	for _, raw := range raws {
+		msg, active, err := decodeDiscussionMessage(raw, fallbackDocID, true)
+		if err != nil {
+			return nil, fmt.Errorf("wetalk: decode message item: %w", err)
+		}
+		if active {
+			out = append(out, msg)
+		}
+	}
+	return out, nil
+}
+
+// decodeDiscussionMessage parses both WeTalk SSE message payloads and
+// /api/documents/{id}/messages history items (which may use id/authorId/kind
+// and object-encoded mentions/replyTo). Deleted or recalled items return
+// active=false.
+func decodeDiscussionMessage(raw json.RawMessage, fallbackDocID string, allowKindFallback bool) (DiscussionMessage, bool, error) {
+	var wire struct {
+		DocID            string            `json:"docId"`
+		MessageID        string            `json:"messageId"`
+		ID               string            `json:"id"`
+		AuthorVID        string            `json:"authorVid"`
+		AuthorID         string            `json:"authorId"`
+		AuthorName       string            `json:"authorName"`
+		Content          string            `json:"content"`
+		MsgKind          string            `json:"msgKind"`
+		Kind             string            `json:"kind"`
+		Mentions         []json.RawMessage `json:"mentions"`
+		ReplyTo          json.RawMessage   `json:"replyTo"`
+		ReplyToAuthorVID string            `json:"replyToAuthorVid"`
+		Timestamp        int64             `json:"timestamp"`
+		Deleted          bool              `json:"deleted"`
+		IsDeleted        bool              `json:"isDeleted"`
+		Recalled         bool              `json:"recalled"`
+		IsRecalled       bool              `json:"isRecalled"`
+	}
+	if err := json.Unmarshal(raw, &wire); err != nil {
+		return DiscussionMessage{}, false, err
+	}
+	if wire.Deleted || wire.IsDeleted || wire.Recalled || wire.IsRecalled {
+		return DiscussionMessage{}, false, nil
+	}
+
+	var mentions []string
+	if len(wire.Mentions) > 0 {
+		mentions = make([]string, 0, len(wire.Mentions))
+		for _, item := range wire.Mentions {
+			trimmed := bytes.TrimSpace(item)
+			if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+				continue
+			}
+			var s string
+			if err := json.Unmarshal(trimmed, &s); err == nil {
+				if s = strings.TrimSpace(s); s != "" {
+					mentions = append(mentions, s)
+				}
+				continue
+			}
+			var obj struct {
+				VID string `json:"vid"`
+				ID  string `json:"id"`
+			}
+			if err := json.Unmarshal(trimmed, &obj); err == nil {
+				if v := firstNonEmpty(obj.VID, obj.ID); v != "" {
+					mentions = append(mentions, v)
+				}
+			}
+		}
+	}
+
+	replyTo := ""
+	replyToAuthor := strings.TrimSpace(wire.ReplyToAuthorVID)
+	if trimmed := bytes.TrimSpace(wire.ReplyTo); len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err == nil {
+			replyTo = strings.TrimSpace(s)
+		} else {
+			var obj struct {
+				MessageID string `json:"messageId"`
+				ID        string `json:"id"`
+				AuthorVID string `json:"authorVid"`
+				AuthorID  string `json:"authorId"`
+			}
+			if err := json.Unmarshal(trimmed, &obj); err == nil {
+				replyTo = firstNonEmpty(obj.MessageID, obj.ID)
+				if replyToAuthor == "" {
+					replyToAuthor = firstNonEmpty(obj.AuthorVID, obj.AuthorID)
+				}
+			}
+		}
+	}
+
+	msgKind := strings.TrimSpace(wire.MsgKind)
+	if msgKind == "" && allowKindFallback {
+		msgKind = strings.TrimSpace(wire.Kind)
+	}
+
+	return DiscussionMessage{
+		DocID:            firstNonEmpty(wire.DocID, fallbackDocID),
+		MessageID:        firstNonEmpty(wire.MessageID, wire.ID),
+		AuthorVID:        firstNonEmpty(wire.AuthorVID, wire.AuthorID),
+		AuthorName:       wire.AuthorName,
+		Content:          wire.Content,
+		MsgKind:          msgKind,
+		Mentions:         mentions,
+		ReplyTo:          replyTo,
+		ReplyToAuthorVID: replyToAuthor,
+		Timestamp:        wire.Timestamp,
+	}, true, nil
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if s := strings.TrimSpace(v); s != "" {
+			return s
+		}
+	}
+	return ""
 }
 
 // PushWhiteboardMessage posts bot content and validates that WeTalk accepted

@@ -1966,9 +1966,52 @@ func (h *Handler) CreateComment(w http.ResponseWriter, r *http.Request) {
 
 	// Fetch linked attachments so the response includes them.
 	groupedAtt := h.groupAttachments(r, []pgtype.UUID{comment.ID})
-	resp := commentToResponse(comment, nil, groupedAtt[uuidToString(comment.ID)])
-	resp.IssueRevision = created.IssueRevision
 	slog.Info("comment created", append(logger.RequestAttrs(r), "comment_id", uuidToString(comment.ID), "issue_id", issueID)...)
+	originatorUserID := h.invokeOriginatorFromRequest(r, authorType, authorID)
+	// The comment is already saved; a blocked mention must not fail the whole
+	// request. Surface the per-target outcomes so the client can show partial
+	// success instead of a silent no-op (MUL-4525 §2).
+	resp := h.publishAndTriggerComment(
+		r.Context(),
+		issue,
+		created,
+		parentComment,
+		rootComment,
+		groupedAtt[uuidToString(comment.ID)],
+		authorType,
+		authorID,
+		originatorUserID,
+		h.wakeupSourceTaskID(r),
+		suppressAgentIDs,
+		steer,
+	)
+	if !steer.empty() {
+		applyCommentSupplements(&resp, h.listCommentSupplements(r.Context(), issue.WorkspaceID, []pgtype.UUID{comment.ID})[uuidToString(comment.ID)])
+	}
+
+	writeJSON(w, http.StatusCreated, resp)
+}
+
+// publishAndTriggerComment runs the post-commit comment pipeline shared by
+// CreateComment and internal channel dispatchers (such as WeTalk): publishes
+// EventCommentCreated, auto-unresolves a replied thread, and evaluates agent
+// triggers/mentions through triggerTasksForComment so both paths share one
+// source of truth.
+func (h *Handler) publishAndTriggerComment(
+	ctx context.Context,
+	issue db.Issue,
+	created db.CreateCommentRow,
+	parentComment *db.Comment,
+	rootComment *db.Comment,
+	attachments []AttachmentResponse,
+	authorType, authorID, originatorUserID string,
+	wakeupSourceTaskID pgtype.UUID,
+	suppressAgentIDs []pgtype.UUID,
+	steer commentSteerRequest,
+) CommentResponse {
+	comment := created.Comment()
+	resp := commentToResponse(comment, nil, attachments)
+	resp.IssueRevision = created.IssueRevision
 	h.publish(protocol.EventCommentCreated, uuidToString(issue.WorkspaceID), authorType, authorID, map[string]any{
 		"comment":             resp,
 		"issue_title":         issue.Title,
@@ -1982,18 +2025,10 @@ func (h *Handler) CreateComment(w http.ResponseWriter, r *http.Request) {
 	// so the reply is visible regardless of the unresolve outcome. Shared with
 	// the agent task path (TaskService.createAgentComment) — both reply paths
 	// must keep the resolved root in sync.
-	h.TaskService.AutoUnresolveThreadOnReply(r.Context(), rootComment, uuidToString(issue.WorkspaceID), authorType, authorID, h.wakeupSourceTaskID(r))
+	h.TaskService.AutoUnresolveThreadOnReply(ctx, rootComment, uuidToString(issue.WorkspaceID), authorType, authorID, wakeupSourceTaskID)
 
-	originatorUserID := h.invokeOriginatorFromRequest(r, authorType, authorID)
-	// The comment is already saved; a blocked mention must not fail the whole
-	// request. Surface the per-target outcomes so the client can show partial
-	// success instead of a silent no-op (MUL-4525 §2).
-	resp.TriggerOutcomes = h.triggerTasksForComment(r.Context(), issue, comment, parentComment, authorType, authorID, originatorUserID, suppressAgentIDs, steer)
-	if !steer.empty() {
-		applyCommentSupplements(&resp, h.listCommentSupplements(r.Context(), issue.WorkspaceID, []pgtype.UUID{comment.ID})[uuidToString(comment.ID)])
-	}
-
-	writeJSON(w, http.StatusCreated, resp)
+	resp.TriggerOutcomes = h.triggerTasksForComment(ctx, issue, comment, parentComment, authorType, authorID, originatorUserID, suppressAgentIDs, steer)
+	return resp
 }
 
 // clientAuthorableCommentTypes is what POST /comments accepts. `status_change`

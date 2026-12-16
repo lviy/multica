@@ -461,6 +461,11 @@ AND NOT ($2::text = 'member' AND EXISTS (
           WHERE pm.project_id = private_project.id AND pm.user_id = $3
       )
 ))
+AND NOT ($2::text = 'member' AND EXISTS (
+    SELECT 1 FROM issue wetalk_issue
+    WHERE wetalk_issue.id = $6
+      AND wetalk_issue.origin_type = 'wetalk_chat'
+))
 RETURNING id, workspace_id, recipient_type, recipient_id, type, severity, issue_id, title, body, read, archived, created_at, actor_type, actor_id, details, section, snoozed_until, snoozed_at, returned_at
 `
 

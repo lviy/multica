@@ -938,7 +938,7 @@ func buildSearchQuery(phrase string, terms []string, queryNum int, hasNum bool, 
 		)
 	}
 
-	issueWhere := "i.workspace_id = " + wsParam
+	issueWhere := "i.workspace_id = " + wsParam + " AND i.origin_type IS DISTINCT FROM 'wetalk_chat'"
 	if projectParam != "" {
 		issueWhere += " AND i.project_id = " + projectParam
 	}
@@ -1663,7 +1663,7 @@ func (h *Handler) ListIssues(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Build dynamic SQL — same approach as ListGroupedIssues.
-	where := []string{"i.workspace_id = $1"}
+	where := []string{"i.workspace_id = $1", "i.origin_type IS DISTINCT FROM 'wetalk_chat'"}
 	if r.URL.Query().Get("blocked") == "true" {
 		where = append(where, blockedIssuePredicate)
 	}
@@ -2139,7 +2139,7 @@ func (h *Handler) ListGroupedIssues(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	where := []string{"i.workspace_id = $1"}
+	where := []string{"i.workspace_id = $1", "i.origin_type IS DISTINCT FROM 'wetalk_chat'"}
 	if r.URL.Query().Get("blocked") == "true" {
 		where = append(where, blockedIssuePredicate)
 	}

@@ -42,6 +42,7 @@ import (
 	"github.com/multica-ai/multica/server/internal/integrations/telegram"
 	"github.com/multica-ai/multica/server/internal/integrations/wecom"
 	"github.com/multica-ai/multica/server/internal/integrations/weixin"
+	"github.com/multica-ai/multica/server/internal/integrations/wetalk"
 	obsmetrics "github.com/multica-ai/multica/server/internal/metrics"
 	"github.com/multica-ai/multica/server/internal/middleware"
 	"github.com/multica-ai/multica/server/internal/projectaccess"
@@ -1379,6 +1380,43 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 		logSecretboxGateDisabled("telegram integration", "MULTICA_TELEGRAM_SECRET_KEY", err)
 	}
 
+	// WeTalk whiteboard-bot integration. Gated by MULTICA_WETALK_SECRET_KEY;
+	// when unset, handlers return 503/empty and no Factory or bus subscriber is
+	// registered. Active installations are driven by the shared
+	// engine.Supervisor via channel.Registry.
+	if wetalkKey, err := secretbox.LoadKey("MULTICA_WETALK_SECRET_KEY"); err == nil {
+		box, err := secretbox.New(wetalkKey)
+		if err != nil {
+			slog.Error("wetalk: secretbox.New failed; wetalk integration disabled", "error", err)
+		} else {
+			wetalkAppURL := appURLFromEnv()
+			wetalkInbound := wetalk.NewInboundProcessor(queries, h.NewWeTalkIssueDispatcher(), wetalkAppURL, slog.Default())
+			wetalkOutbound := wetalk.NewOutbound(queries, box, wetalkAppURL, nil, wetalkInbound.RecordBotMessage, slog.Default())
+			wetalkOutbound.Register(bus)
+			h.WeTalkOutbound = wetalkOutbound
+
+			wetalk.RegisterWeTalk(channelRegistry, wetalk.ChannelDeps{
+				Box:     box,
+				Inbound: wetalkInbound,
+				Logger:  slog.Default(),
+			})
+
+			var wetalkNotifier wetalk.SupervisorNotifier
+			if h.ChannelSupervisor != nil {
+				wetalkNotifier = h.ChannelSupervisor
+			}
+			installSvc, ierr := wetalk.NewInstallService(queries, pool, box, wetalkNotifier, slog.Default())
+			if ierr != nil {
+				slog.Error("wetalk: InstallService init failed; install disabled", "error", ierr)
+			} else {
+				h.WeTalkInstall = installSvc
+			}
+			slog.Info("wetalk integration enabled (per-installation SSE)")
+		}
+	} else {
+		logSecretboxGateDisabled("wetalk integration", "MULTICA_WETALK_SECRET_KEY", err)
+	}
+
 	// Composio integration (MUL-3720). Gated by COMPOSIO_API_KEY plus the
 	// composio_mcp_apps feature flag. The env var is the project-scoped key the
 	// standalone SDK authenticates Composio with (sent as x-api-key; the project
@@ -2126,6 +2164,17 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 					r.Use(middleware.RequireWorkspaceRoleFromURL(queries, "id", "owner", "admin"))
 					r.Delete("/telegram/installations/{installationId}", h.RevokeTelegramInstallation)
 					r.Post("/telegram/install", h.RegisterTelegramBot)
+				})
+
+				// WeTalk integration: member-visible list; admin-only install + revoke.
+				r.Group(func(r chi.Router) {
+					r.Use(middleware.RequireWorkspaceMemberFromURL(queries, "id"))
+					r.Get("/wetalk/installations", h.ListWeTalkInstallations)
+				})
+				r.Group(func(r chi.Router) {
+					r.Use(middleware.RequireWorkspaceRoleFromURL(queries, "id", "owner", "admin"))
+					r.Delete("/wetalk/installations/{installationId}", h.RevokeWeTalkInstallation)
+					r.Post("/wetalk/install", h.RegisterWeTalkBot)
 				})
 			})
 		})

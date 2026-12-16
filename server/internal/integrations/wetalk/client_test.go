@@ -340,3 +340,64 @@ func marshalEventJSON(t *testing.T, kind string, message DiscussionMessage) stri
 	}
 	return string(raw)
 }
+
+func TestClientValidateSessionTopLevelVID(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"vid":"2199025088954","user":{"engName":"xeryliu","name":"刘"}}`)
+	}))
+	defer server.Close()
+
+	client := NewClient(server.URL, "api-key", server.Client())
+	info, err := client.ValidateSession(context.Background())
+	if err != nil {
+		t.Fatalf("ValidateSession: %v", err)
+	}
+	if info.ID != "2199025088954" || info.EngName != "xeryliu" || info.Name != "刘" {
+		t.Fatalf("SessionInfo = %+v", info)
+	}
+}
+
+func TestClientSubscribeEvents502IsRetryable(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = fmt.Fprint(w, "<html>502 Bad Gateway</html>")
+	}))
+	defer server.Close()
+
+	client := NewClient(server.URL, "api-key", server.Client())
+	err := client.SubscribeEvents(context.Background(), SubscribeTarget{ProjectID: "project-1"}, func(SSEEvent) error { return nil })
+	if err == nil {
+		t.Fatal("expected error for HTTP 502")
+	}
+	if errors.Is(err, ErrAuthRejected) {
+		t.Fatalf("HTTP 502 must be retryable, not ErrAuthRejected: %v", err)
+	}
+}
+
+func TestClientFetchMessagesSinceAlternateWireShapes(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"messages":[
+			{"id":"m1","authorId":"2199025088954","authorName":"xeryliu","content":"hi","kind":"text","mentions":[{"vid":"a_knot_b8b40eb670"}],"replyTo":{"id":"m0","authorVid":"a_knot_b8b40eb670"},"timestamp":1700000000010},
+			{"id":"m2","authorId":"2199025088954","content":"recalled","recalled":true,"timestamp":1700000000011}
+		]}`)
+	}))
+	defer server.Close()
+
+	client := NewClient(server.URL, "api-key", server.Client())
+	msgs, err := client.FetchMessagesSince(context.Background(), "doc-42", 1700000000000)
+	if err != nil {
+		t.Fatalf("FetchMessagesSince: %v", err)
+	}
+	if len(msgs) != 1 {
+		t.Fatalf("len(msgs) = %d, want 1 (recalled must be skipped): %+v", len(msgs), msgs)
+	}
+	got := msgs[0]
+	if got.DocID != "doc-42" || got.MessageID != "m1" || got.AuthorVID != "2199025088954" ||
+		got.MsgKind != "text" || got.ReplyTo != "m0" || got.ReplyToAuthorVID != "a_knot_b8b40eb670" ||
+		!reflect.DeepEqual(got.Mentions, []string{"a_knot_b8b40eb670"}) {
+		t.Fatalf("unexpected decoded message: %+v", got)
+	}
+}
