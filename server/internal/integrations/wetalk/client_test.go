@@ -1,0 +1,342 @@
+package wetalk
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestClientValidateSession(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/api/auth/session" {
+			t.Errorf("request = %s %s", r.Method, r.URL.Path)
+		}
+		if got := r.Header.Get("Authorization"); got != "Bearer api-key" {
+			t.Errorf("Authorization = %q", got)
+		}
+		if got := r.Header.Get("Accept"); got != "application/json" {
+			t.Errorf("Accept = %q", got)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"user": map[string]string{"id": "2199025088954", "engName": "xeryliu", "name": "刘"},
+		})
+	}))
+	defer server.Close()
+
+	client := NewClient(server.URL+"/", " api-key ", server.Client())
+	info, err := client.ValidateSession(context.Background())
+	if err != nil {
+		t.Fatalf("ValidateSession: %v", err)
+	}
+	want := SessionInfo{ID: "2199025088954", EngName: "xeryliu", Name: "刘"}
+	if info != want {
+		t.Fatalf("SessionInfo = %+v, want %+v", info, want)
+	}
+}
+
+func TestClientValidateSessionUnauthorized(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{name: "HTTP 401", status: http.StatusUnauthorized, body: `{"code":401,"message":"invalid token"}`},
+		{name: "HTTP 200 JSON 401", status: http.StatusOK, body: `{"code":401,"message":"invalid token"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer server.Close()
+			client := NewClient(server.URL, "bad-key", server.Client())
+			if _, err := client.ValidateSession(context.Background()); !errors.Is(err, ErrAuthRejected) {
+				t.Fatalf("error = %v, want ErrAuthRejected", err)
+			}
+		})
+	}
+}
+
+func TestClientSubscribeEvents(t *testing.T) {
+	longContent := strings.Repeat("x", 128*1024)
+	message := DiscussionMessage{
+		DocID:      "doc-1",
+		MessageID:  "message-1",
+		AuthorVID:  "2199025088954",
+		AuthorName: "xeryliu",
+		Content:    longContent,
+		MsgKind:    "text",
+		Mentions:   []string{"a_knot_b8b40eb670"},
+		ReplyTo:    "message-0",
+		Timestamp:  1700000000001,
+	}
+	messageJSON := marshalEventJSON(t, "message", message)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/api/disc-events/subscribe" {
+			t.Errorf("request = %s %s", r.Method, r.URL.Path)
+		}
+		if got := r.URL.Query().Get("projectId"); got != "project-1" {
+			t.Errorf("projectId = %q", got)
+		}
+		if got := r.Header.Get("Authorization"); got != "Bearer api-key" {
+			t.Errorf("Authorization = %q", got)
+		}
+		if got := r.Header.Get("Accept"); got != "text/event-stream" {
+			t.Errorf("Accept = %q", got)
+		}
+		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+		_, _ = fmt.Fprintf(w, "event: subscribed\ndata: {\"projectId\":\"project-1\"}\n\n")
+		_, _ = fmt.Fprint(w, ": ping\n\n")
+		_, _ = fmt.Fprintf(w, "data: %s\n\n", messageJSON)
+		_, _ = fmt.Fprint(w, "event: mutation\ndata: {\"docId\":\"doc-1\",\"timestamp\":1700000000002}\n\n")
+		_, _ = fmt.Fprint(w, "data: {\"kind\":\"doc_edit\",\"docId\":\"doc-2\",\"timestamp\":1700000000003}\n\n")
+	}))
+	defer server.Close()
+
+	client := NewClient(server.URL, "api-key", server.Client())
+	var events []SSEEvent
+	err := client.SubscribeEvents(context.Background(), SubscribeTarget{ProjectID: "project-1"}, func(event SSEEvent) error {
+		events = append(events, event)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("SubscribeEvents: %v", err)
+	}
+	if len(events) != 3 {
+		t.Fatalf("received %d events, want 3 (subscribed and ping must be ignored): %+v", len(events), events)
+	}
+	if events[0].Kind != "message" || !reflect.DeepEqual(events[0].DiscussionMessage, message) {
+		t.Errorf("message event mismatch: kind=%q message=%+v", events[0].Kind, events[0].DiscussionMessage)
+	}
+	if len(events[0].Content) != 128*1024 {
+		t.Errorf("long content length = %d", len(events[0].Content))
+	}
+	if events[1].Kind != "mutation" || events[1].DocID != "doc-1" || events[1].Timestamp != 1700000000002 {
+		t.Errorf("mutation event = %+v", events[1])
+	}
+	if events[2].Kind != "doc_edit" || events[2].DocID != "doc-2" {
+		t.Errorf("doc_edit event = %+v", events[2])
+	}
+}
+
+func TestClientSubscribeEventsDocIDs(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.URL.Query().Get("docIds"); got != "doc-1,doc-2" {
+			t.Errorf("docIds = %q", got)
+		}
+		if got := r.URL.Query().Get("projectId"); got != "" {
+			t.Errorf("unexpected projectId = %q", got)
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprint(w, "data: {\"kind\":\"doc_edit\",\"docId\":\"doc-2\"}\n\n")
+	}))
+	defer server.Close()
+
+	client := NewClient(server.URL, "api-key", server.Client())
+	var events []SSEEvent
+	if err := client.SubscribeEvents(context.Background(), SubscribeTarget{DocIDs: []string{"doc-1", "doc-2"}}, func(event SSEEvent) error {
+		events = append(events, event)
+		return nil
+	}); err != nil {
+		t.Fatalf("SubscribeEvents: %v", err)
+	}
+	if len(events) != 1 || events[0].DocID != "doc-2" {
+		t.Fatalf("events = %+v", events)
+	}
+}
+
+func TestClientSubscribeEventsRejectsHTTP200JSON(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		_, _ = fmt.Fprint(w, `{"code":401,"message":"invalid token"}`)
+	}))
+	defer server.Close()
+
+	client := NewClient(server.URL, "bad-key", server.Client())
+	called := false
+	err := client.SubscribeEvents(context.Background(), SubscribeTarget{ProjectID: "project-1"}, func(SSEEvent) error {
+		called = true
+		return nil
+	})
+	if !errors.Is(err, ErrAuthRejected) {
+		t.Fatalf("error = %v, want ErrAuthRejected", err)
+	}
+	if called {
+		t.Fatal("onEvent was called for a JSON auth rejection")
+	}
+}
+
+func TestClientSubscribeEventsContextCancel(t *testing.T) {
+	started := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
+		close(started)
+		<-r.Context().Done()
+	}))
+	defer server.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	client := NewClient(server.URL, "api-key", server.Client())
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- client.SubscribeEvents(ctx, SubscribeTarget{ProjectID: "project-1"}, func(SSEEvent) error { return nil })
+	}()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("stream did not start")
+	}
+	cancel()
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("SubscribeEvents after cancel = %v, want nil", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("SubscribeEvents did not exit after cancellation")
+	}
+}
+
+func TestClientFetchMessagesSince(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/api/documents/doc-1/messages" {
+			t.Errorf("request = %s %s", r.Method, r.URL.Path)
+		}
+		if got := r.URL.Query().Get("since"); got != "1700000000000" {
+			t.Errorf("since = %q", got)
+		}
+		if got := r.Header.Get("Authorization"); got != "Bearer api-key" {
+			t.Errorf("Authorization = %q", got)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"messages":[{"docId":"doc-1","messageId":"message-1","authorVid":"vid-1","authorName":"Alice","content":"hello","msgKind":"text","mentions":["a_knot_b8b40eb670"],"replyTo":"message-0","timestamp":1700000000001}]}`)
+	}))
+	defer server.Close()
+
+	client := NewClient(server.URL, "api-key", server.Client())
+	messages, err := client.FetchMessagesSince(context.Background(), "doc-1", 1700000000000)
+	if err != nil {
+		t.Fatalf("FetchMessagesSince: %v", err)
+	}
+	want := []DiscussionMessage{{
+		DocID: "doc-1", MessageID: "message-1", AuthorVID: "vid-1", AuthorName: "Alice",
+		Content: "hello", MsgKind: "text", Mentions: []string{"a_knot_b8b40eb670"},
+		ReplyTo: "message-0", Timestamp: 1700000000001,
+	}}
+	if !reflect.DeepEqual(messages, want) {
+		t.Fatalf("messages = %+v, want %+v", messages, want)
+	}
+}
+
+func TestClientPushWhiteboardMessage(t *testing.T) {
+	wantRequest := WhiteboardPushRequest{
+		AgentVID: "a_knot_b8b40eb670",
+		DocID:    "doc-1",
+		Content:  "已派单 LVIY-543",
+		Mentions: []string{"2199025088954"},
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/api/knot-agents/whiteboard-push" {
+			t.Errorf("request = %s %s", r.Method, r.URL.Path)
+		}
+		if got := r.Header.Get("Authorization"); got != "Bearer api-key" {
+			t.Errorf("Authorization = %q", got)
+		}
+		if got := r.Header.Get("Content-Type"); got != "application/json" {
+			t.Errorf("Content-Type = %q", got)
+		}
+		var got WhiteboardPushRequest
+		if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+			t.Errorf("decode request: %v", err)
+		}
+		if !reflect.DeepEqual(got, wantRequest) {
+			t.Errorf("request body = %+v, want %+v", got, wantRequest)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"started":true,"messageId":"message-ack"}`)
+	}))
+	defer server.Close()
+
+	client := NewClient(server.URL, "api-key", server.Client())
+	result, err := client.PushWhiteboardMessage(context.Background(), wantRequest)
+	if err != nil {
+		t.Fatalf("PushWhiteboardMessage: %v", err)
+	}
+	if !result.Started || result.MessageID != "message-ack" {
+		t.Fatalf("result = %+v", result)
+	}
+}
+
+func TestClientPushWhiteboardMessageOmitsEmptyMentions(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("decode request: %v", err)
+		}
+		if _, exists := body["mentions"]; exists {
+			t.Errorf("empty mentions was not omitted: %+v", body)
+		}
+		_, _ = fmt.Fprint(w, `{"started":true,"messageId":"message-ack"}`)
+	}))
+	defer server.Close()
+	client := NewClient(server.URL, "api-key", server.Client())
+	_, err := client.PushWhiteboardMessage(context.Background(), WhiteboardPushRequest{AgentVID: "agent", DocID: "doc", Content: "ack"})
+	if err != nil {
+		t.Fatalf("PushWhiteboardMessage: %v", err)
+	}
+}
+
+func TestClientPushWhiteboardMessageErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		status    int
+		body      string
+		authError bool
+	}{
+		{name: "HTTP error", status: http.StatusInternalServerError, body: `{"message":"failed"}`},
+		{name: "JSON auth error", status: http.StatusOK, body: `{"code":401,"message":"invalid token"}`, authError: true},
+		{name: "not started", status: http.StatusOK, body: `{"started":false,"messageId":"message-ack"}`},
+		{name: "missing message ID", status: http.StatusOK, body: `{"started":true}`},
+		{name: "malformed JSON", status: http.StatusOK, body: `not-json`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer server.Close()
+			client := NewClient(server.URL, "api-key", server.Client())
+			_, err := client.PushWhiteboardMessage(context.Background(), WhiteboardPushRequest{AgentVID: "agent", DocID: "doc", Content: "ack"})
+			if err == nil {
+				t.Fatal("PushWhiteboardMessage succeeded, want error")
+			}
+			if tc.authError != errors.Is(err, ErrAuthRejected) {
+				t.Fatalf("errors.Is(ErrAuthRejected) = %v, want %v (error %v)", errors.Is(err, ErrAuthRejected), tc.authError, err)
+			}
+		})
+	}
+}
+
+func marshalEventJSON(t *testing.T, kind string, message DiscussionMessage) string {
+	t.Helper()
+	raw, err := json.Marshal(SSEEvent{Kind: kind, DiscussionMessage: message})
+	if err != nil {
+		t.Fatalf("marshal SSE event: %v", err)
+	}
+	return string(raw)
+}
