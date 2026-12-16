@@ -161,7 +161,7 @@ func TestOutboundPushesAgentReplyAndFiltersNonAgent(t *testing.T) {
 		},
 	})
 
-	// Agent comment (as a struct like handler.CommentResponse) with long body must push + truncate + append link.
+	// Agent comment (as a struct like handler.CommentResponse) with long body must push in full without truncation.
 	type commentStruct struct {
 		IssueID    string `json:"issue_id"`
 		AuthorType string `json:"author_type"`
@@ -169,6 +169,7 @@ func TestOutboundPushesAgentReplyAndFiltersNonAgent(t *testing.T) {
 		Content    string `json:"content"`
 		Type       string `json:"type"`
 	}
+	longBody := strings.Repeat("测", 12000) + "结尾标记"
 	bus.Publish(events.Event{
 		Type: protocol.EventCommentCreated,
 		Payload: map[string]any{
@@ -176,7 +177,7 @@ func TestOutboundPushesAgentReplyAndFiltersNonAgent(t *testing.T) {
 				IssueID:    util.UUIDToString(issueID),
 				AuthorType: "agent",
 				AuthorID:   util.UUIDToString(andaID),
-				Content:    strings.Repeat("测", maxOutboundBodyRunes+50),
+				Content:    longBody,
 				Type:       "comment",
 			},
 		},
@@ -203,11 +204,30 @@ func TestOutboundPushesAgentReplyAndFiltersNonAgent(t *testing.T) {
 	if !strings.HasPrefix(got.Content, "**[安达]**\n") {
 		t.Fatalf("expected non-default agent prefix: %q", got.Content[:min(40, len(got.Content))])
 	}
-	if !strings.HasSuffix(got.Content, "…") || strings.Contains(got.Content, "http") || strings.Contains(got.Content, "LVIY-543") {
-		t.Fatalf("expected truncated body without issue link/footer, got tail: %q", got.Content[len(got.Content)-120:])
+	if !strings.HasSuffix(got.Content, "结尾标记") || strings.Contains(got.Content, "http") || strings.Contains(got.Content, "LVIY-543") {
+		t.Fatalf("expected full body without truncation or issue link/footer, got tail: %q", got.Content[len(got.Content)-120:])
 	}
 	if recordedID != "out-msg-1" {
 		t.Fatalf("recordedID = %q, want out-msg-1", recordedID)
+	}
+}
+
+func TestSplitOutboundChunks(t *testing.T) {
+	short := "hello world"
+	if got := splitOutboundChunks(short, 100); len(got) != 1 || got[0] != short {
+		t.Fatalf("short split = %+v, want [%q]", got, short)
+	}
+
+	p1 := strings.Repeat("甲", 60)
+	p2 := strings.Repeat("乙", 60)
+	p3 := strings.Repeat("丙", 35)
+	full := p1 + "\n\n" + p2 + "\n\n" + p3
+	chunks := splitOutboundChunks(full, 100)
+	if len(chunks) != 2 {
+		t.Fatalf("len(chunks) = %d, want 2: %+v", len(chunks), chunks)
+	}
+	if chunks[0] != p1 || chunks[1] != p2+"\n\n"+p3 {
+		t.Fatalf("unexpected paragraph split: chunk0=%d runes, chunk1=%d runes", len([]rune(chunks[0])), len([]rune(chunks[1])))
 	}
 }
 

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -23,9 +24,9 @@ import (
 )
 
 const (
-	outboundPushTimeout  = 15 * time.Second
-	outboundConcurrency  = 8
-	maxOutboundBodyRunes = 1500
+	outboundPushTimeout   = 30 * time.Second
+	outboundConcurrency   = 8
+	maxOutboundChunkRunes = 16000
 )
 
 // outboundStore is the narrow DB surface Outbound requires; *db.Queries
@@ -237,23 +238,26 @@ func (o *Outbound) deliver(ctx context.Context, issueID, authorAgentID pgtype.UU
 			prefixName = agentName
 		}
 		formatted := formatOutboundReply(prefixName, content)
+		chunks := splitOutboundChunks(formatted, maxOutboundChunkRunes)
 
 		c := newClient(creds.ServerURL, creds.APIKey, o.httpClient)
-		res, err := c.pushWhiteboardMessage(ctx, whiteboardPushRequest{
-			AgentVID: creds.AppID,
-			DocID:    binding.DiscussionID,
-			Content:  formatted,
-		})
-		if err != nil {
-			o.logger.WarnContext(ctx, "wetalk: outbound whiteboard push failed",
-				"installation_id", util.UUIDToString(inst.ID),
-				"doc_id", binding.DiscussionID,
-				"issue_id", util.UUIDToString(issueID),
-				"error", err)
-			continue
-		}
-		if o.onPushRecorded != nil {
-			o.onPushRecorded(inst.ID, res.MessageID)
+		for _, chunk := range chunks {
+			res, err := c.pushWhiteboardMessage(ctx, whiteboardPushRequest{
+				AgentVID: creds.AppID,
+				DocID:    binding.DiscussionID,
+				Content:  chunk,
+			})
+			if err != nil {
+				o.logger.WarnContext(ctx, "wetalk: outbound whiteboard push failed",
+					"installation_id", util.UUIDToString(inst.ID),
+					"doc_id", binding.DiscussionID,
+					"issue_id", util.UUIDToString(issueID),
+					"error", err)
+				break
+			}
+			if o.onPushRecorded != nil {
+				o.onPushRecorded(inst.ID, res.MessageID)
+			}
 		}
 	}
 }
@@ -280,11 +284,45 @@ func canInstallerAccessIssue(ctx context.Context, q projectaccess.Querier, works
 }
 
 func formatOutboundReply(agentName, content string) string {
-	body := truncateRunes(strings.TrimSpace(content), maxOutboundBodyRunes)
+	body := strings.TrimSpace(content)
 	if agentName == "" {
 		return body
 	}
 	return fmt.Sprintf("**[%s]**\n%s", agentName, body)
+}
+
+func splitOutboundChunks(text string, maxRunes int) []string {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return nil
+	}
+	if maxRunes <= 0 || utf8.RuneCountInString(text) <= maxRunes {
+		return []string{text}
+	}
+
+	var chunks []string
+	remaining := text
+	for utf8.RuneCountInString(remaining) > maxRunes {
+		runes := []rune(remaining)
+		cut := maxRunes
+		// Prefer splitting at a paragraph break, then single newline, within the second half of the window.
+		window := string(runes[:maxRunes])
+		minBreak := maxRunes / 2
+		if idx := strings.LastIndex(window, "\n\n"); idx > 0 && utf8.RuneCountInString(window[:idx]) >= minBreak {
+			cut = utf8.RuneCountInString(window[:idx])
+		} else if idx := strings.LastIndex(window, "\n"); idx > 0 && utf8.RuneCountInString(window[:idx]) >= minBreak {
+			cut = utf8.RuneCountInString(window[:idx])
+		}
+		part := strings.TrimSpace(string(runes[:cut]))
+		if part != "" {
+			chunks = append(chunks, part)
+		}
+		remaining = strings.TrimSpace(string(runes[cut:]))
+	}
+	if remaining != "" {
+		chunks = append(chunks, remaining)
+	}
+	return chunks
 }
 
 func extractCommentPayload(payload any) (commentEventPayload, bool) {
