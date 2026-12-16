@@ -490,3 +490,48 @@ func TestClientSubscribeEventsDistinguishes403TargetForbidden(t *testing.T) {
 		})
 	}
 }
+
+func TestClientUnwrapsCodeDataEnvelope(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/auth/session":
+			_, _ = w.Write([]byte(`{"code":0,"data":{"user":{"id":"2199025088954","engName":"xeryliu","name":"刘轩睿"}}}`))
+		case "/api/documents/doc-env/messages":
+			_, _ = w.Write([]byte(`{"code":0,"data":{"messages":[{"id":"m-env-1","authorId":"2199025088954","authorName":"刘轩睿","content":"hello","timestamp":1797408946993,"kind":"text"}]}}`))
+		case "/api/knot-agents/whiteboard-push":
+			_, _ = w.Write([]byte(`{"code":0,"data":{"started":true,"messageId":"msg-env-1"}}`))
+		default:
+			t.Errorf("unexpected path %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	c := newClient(server.URL, "api-key", server.Client())
+	info, err := c.validateSession(context.Background())
+	if err != nil {
+		t.Fatalf("validateSession: %v", err)
+	}
+	if info.ID != "2199025088954" || info.EngName != "xeryliu" {
+		t.Fatalf("sessionInfo = %+v", info)
+	}
+	msgs, err := c.fetchMessagesSince(context.Background(), "doc-env", 1000)
+	if err != nil {
+		t.Fatalf("fetchMessagesSince: %v", err)
+	}
+	if len(msgs) != 1 || msgs[0].MessageID != "m-env-1" || msgs[0].AuthorVID != "2199025088954" {
+		t.Fatalf("messages = %+v", msgs)
+	}
+	res, err := c.pushWhiteboardMessage(context.Background(), whiteboardPushRequest{
+		AgentVID: "a_knot_b8b40eb670",
+		DocID:    "doc-env",
+		Content:  "ack",
+	})
+	if err != nil {
+		t.Fatalf("pushWhiteboardMessage: %v", err)
+	}
+	if !res.Started || res.MessageID != "msg-env-1" {
+		t.Fatalf("push result = %+v", res)
+	}
+}

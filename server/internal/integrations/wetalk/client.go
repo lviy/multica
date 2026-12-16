@@ -106,18 +106,17 @@ func (c *client) validateSession(ctx context.Context) (sessionInfo, error) {
 	if err != nil {
 		return sessionInfo{}, fmt.Errorf("wetalk: validate session: %w", err)
 	}
+	inner, err := unwrapEnvelope(body)
+	if err != nil {
+		return sessionInfo{}, err
+	}
 	var payload struct {
 		sessionInfo
-		VID     string       `json:"vid"`
-		User    *sessionInfo `json:"user"`
-		Code    int          `json:"code"`
-		Message string       `json:"message"`
+		VID  string       `json:"vid"`
+		User *sessionInfo `json:"user"`
 	}
-	if err := json.Unmarshal(body, &payload); err != nil {
+	if err := json.Unmarshal(inner, &payload); err != nil {
 		return sessionInfo{}, fmt.Errorf("wetalk: decode session response: %w", err)
-	}
-	if err := apiResponseError(payload.Code, payload.Message); err != nil {
-		return sessionInfo{}, err
 	}
 	info := payload.sessionInfo
 	if payload.User != nil {
@@ -307,20 +306,15 @@ func (c *client) fetchMessagesSince(ctx context.Context, docID string, sinceMs i
 	if err != nil {
 		return nil, fmt.Errorf("wetalk: fetch messages: %w", err)
 	}
-	trimmed := bytes.TrimSpace(body)
-	if len(trimmed) == 0 {
-		return nil, errors.New("wetalk: empty messages response")
+	inner, err := unwrapEnvelope(body)
+	if err != nil {
+		return nil, err
 	}
 	var payload struct {
 		Messages []json.RawMessage `json:"messages"`
-		Code     int               `json:"code"`
-		Message  string            `json:"message"`
 	}
-	if err := json.Unmarshal(trimmed, &payload); err != nil {
+	if err := json.Unmarshal(inner, &payload); err != nil {
 		return nil, fmt.Errorf("wetalk: decode messages response: %w", err)
-	}
-	if err := apiResponseError(payload.Code, payload.Message); err != nil {
-		return nil, err
 	}
 	return decodeDiscussionMessages(payload.Messages, strings.TrimSpace(docID))
 }
@@ -465,18 +459,14 @@ func (c *client) pushWhiteboardMessage(ctx context.Context, push whiteboardPushR
 	if err != nil {
 		return whiteboardPushResult{}, fmt.Errorf("wetalk: push whiteboard message: %w", err)
 	}
-	var payload struct {
-		whiteboardPushResult
-		Code    int    `json:"code"`
-		Message string `json:"message"`
-	}
-	if err := json.Unmarshal(body, &payload); err != nil {
-		return whiteboardPushResult{}, fmt.Errorf("wetalk: decode whiteboard push response: %w", err)
-	}
-	if err := apiResponseError(payload.Code, payload.Message); err != nil {
+	inner, err := unwrapEnvelope(body)
+	if err != nil {
 		return whiteboardPushResult{}, err
 	}
-	result := payload.whiteboardPushResult
+	var result whiteboardPushResult
+	if err := json.Unmarshal(inner, &result); err != nil {
+		return whiteboardPushResult{}, fmt.Errorf("wetalk: decode whiteboard push response: %w", err)
+	}
 	if !result.Started {
 		return result, errors.New("wetalk: whiteboard push was not started")
 	}
@@ -540,11 +530,37 @@ func readResponse(resp *http.Response) ([]byte, error) {
 	return body, nil
 }
 
+// unwrapEnvelope checks WeTalk's standard {"code":0,"msg":...,"data":...}
+// JSON wrapper and returns the inner data payload when present, or the original
+// body for bare JSON responses.
+func unwrapEnvelope(body []byte) (json.RawMessage, error) {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 {
+		return nil, errors.New("wetalk: empty JSON response")
+	}
+	var env struct {
+		Code    int             `json:"code"`
+		Msg     string          `json:"msg"`
+		Message string          `json:"message"`
+		Data    json.RawMessage `json:"data"`
+	}
+	if err := json.Unmarshal(trimmed, &env); err != nil {
+		return nil, fmt.Errorf("wetalk: decode response envelope: %w", err)
+	}
+	if err := apiResponseError(env.Code, firstNonEmpty(env.Msg, env.Message)); err != nil {
+		return nil, err
+	}
+	if data := bytes.TrimSpace(env.Data); len(data) > 0 && !bytes.Equal(data, []byte("null")) {
+		return data, nil
+	}
+	return trimmed, nil
+}
+
 func apiResponseError(code int, message string) error {
 	if code == http.StatusUnauthorized || code == http.StatusForbidden {
 		return fmt.Errorf("%w: code=%d", errAuthRejected, code)
 	}
-	if code >= 400 {
+	if code != 0 && code != http.StatusOK {
 		if message != "" {
 			return fmt.Errorf("wetalk: API error %d: %s", code, message)
 		}
