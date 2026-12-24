@@ -1,10 +1,12 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -884,4 +886,325 @@ func (h *Handler) DeletePluginStorage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (h *Handler) pluginAccessibleAgentIDs(ctx context.Context, workspaceID string, actor pluginActor) (map[string]struct{}, bool) {
+	if actor.isMember() {
+		return h.accessibleAgentIDs(ctx, workspaceID, "member", uuidToString(actor.Member.UserID), actor.Member.Role)
+	}
+	return h.accessibleAgentIDs(ctx, workspaceID, "plugin", "", "")
+}
+
+// ListPluginAgents — GET /v1/agents
+func (h *Handler) ListPluginAgents(w http.ResponseWriter, r *http.Request) {
+	caller, actor, ok := h.pluginCaller(w, r, plugincontract.ScopeAgentsRead)
+	if !ok {
+		return
+	}
+	workspaceID := uuidToString(caller.WorkspaceID)
+	allowed, ok := h.pluginAccessibleAgentIDs(r.Context(), workspaceID, actor)
+	if !ok {
+		publicapiv1.WriteProblem(w, r, http.StatusInternalServerError, "internal_error", "failed to resolve agent access")
+		return
+	}
+	agents, err := h.Queries.ListAgents(r.Context(), caller.WorkspaceID)
+	if err != nil {
+		publicapiv1.WriteProblem(w, r, http.StatusInternalServerError, "internal_error", "failed to list agents")
+		return
+	}
+	resp := make([]publicapiv1.Agent, 0, len(agents))
+	for _, agent := range agents {
+		agentID := uuidToString(agent.ID)
+		if _, visible := allowed[agentID]; !visible {
+			continue
+		}
+		resp = append(resp, publicapiv1.Agent{
+			ID:        agentID,
+			Name:      agent.Name,
+			AvatarURL: h.resolveAvatarURLPtr(textToPtr(agent.AvatarUrl)),
+		})
+	}
+	writeJSON(w, http.StatusOK, publicapiv1.AgentListResponse{Agents: resp})
+}
+
+func isActivePluginTaskStatus(status string) bool {
+	switch status {
+	case "running", "dispatched", "queued", "waiting_local_directory":
+		return true
+	default:
+		return false
+	}
+}
+
+type pluginActiveIssueRow struct {
+	ID           pgtype.UUID
+	Number       int32
+	Title        string
+	Status       string
+	Priority     string
+	AssigneeType pgtype.Text
+	AssigneeID   pgtype.UUID
+	ProjectID    pgtype.UUID
+}
+
+func (h *Handler) loadPluginIssuesByIDs(ctx context.Context, workspaceID pgtype.UUID, ids []pgtype.UUID) (map[string]pluginActiveIssueRow, error) {
+	result := make(map[string]pluginActiveIssueRow, len(ids))
+	if len(ids) == 0 {
+		return result, nil
+	}
+	if h.DB != nil {
+		rows, err := h.DB.Query(ctx, `
+			SELECT id, number, title, status, priority, assignee_type, assignee_id, project_id
+			FROM issue
+			WHERE workspace_id = $1 AND id = ANY($2::uuid[])`,
+			workspaceID, ids,
+		)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var row pluginActiveIssueRow
+			if err := rows.Scan(
+				&row.ID,
+				&row.Number,
+				&row.Title,
+				&row.Status,
+				&row.Priority,
+				&row.AssigneeType,
+				&row.AssigneeID,
+				&row.ProjectID,
+			); err != nil {
+				return nil, err
+			}
+			result[uuidToString(row.ID)] = row
+		}
+		return result, rows.Err()
+	}
+	for _, id := range ids {
+		issue, err := h.Queries.GetIssueInWorkspace(ctx, db.GetIssueInWorkspaceParams{
+			ID:          id,
+			WorkspaceID: workspaceID,
+		})
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				continue
+			}
+			return nil, err
+		}
+		result[uuidToString(issue.ID)] = pluginActiveIssueRow{
+			ID:           issue.ID,
+			Number:       issue.Number,
+			Title:        issue.Title,
+			Status:       issue.Status,
+			Priority:     issue.Priority,
+			AssigneeType: issue.AssigneeType,
+			AssigneeID:   issue.AssigneeID,
+			ProjectID:    issue.ProjectID,
+		}
+	}
+	return result, nil
+}
+
+func (h *Handler) loadIssueParticipantAgentIDs(ctx context.Context, workspaceID pgtype.UUID, issueIDs []pgtype.UUID) (map[string]map[string]struct{}, error) {
+	participants := make(map[string]map[string]struct{}, len(issueIDs))
+	if len(issueIDs) == 0 || h.DB == nil {
+		return participants, nil
+	}
+	rows, err := h.DB.Query(ctx, `
+		SELECT issue_id, agent_id
+		FROM (
+			SELECT atq.issue_id, atq.agent_id
+			FROM agent_task_queue atq
+			JOIN agent a ON a.id = atq.agent_id
+			WHERE atq.issue_id = ANY($1::uuid[])
+			  AND a.workspace_id = $2
+			  AND a.kind = 'user'
+			  AND a.archived_at IS NULL
+			UNION
+			SELECT c.issue_id, c.author_id AS agent_id
+			FROM comment c
+			JOIN agent a ON a.id = c.author_id
+			WHERE c.issue_id = ANY($1::uuid[])
+			  AND c.workspace_id = $2
+			  AND c.author_type = 'agent'
+			  AND c.deleted_at IS NULL
+			  AND a.kind = 'user'
+			  AND a.archived_at IS NULL
+		) p`,
+		issueIDs, workspaceID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var issueID, agentID pgtype.UUID
+		if err := rows.Scan(&issueID, &agentID); err != nil {
+			return nil, err
+		}
+		iid := uuidToString(issueID)
+		aid := uuidToString(agentID)
+		if participants[iid] == nil {
+			participants[iid] = make(map[string]struct{})
+		}
+		participants[iid][aid] = struct{}{}
+	}
+	return participants, rows.Err()
+}
+
+// ListPluginActiveTasks — GET /v1/tasks/active
+func (h *Handler) ListPluginActiveTasks(w http.ResponseWriter, r *http.Request) {
+	caller, actor, ok := h.pluginCaller(w, r, plugincontract.ScopeTasksRead)
+	if !ok {
+		return
+	}
+	workspaceID := uuidToString(caller.WorkspaceID)
+	allowed, ok := h.pluginAccessibleAgentIDs(r.Context(), workspaceID, actor)
+	if !ok {
+		publicapiv1.WriteProblem(w, r, http.StatusInternalServerError, "internal_error", "failed to resolve agent access")
+		return
+	}
+	var hidden projectaccess.Hidden
+	if actor.isMember() {
+		var err error
+		hidden, err = projectaccess.ForMember(r.Context(), h.Queries, actor.Member)
+		if err != nil {
+			publicapiv1.WriteProblem(w, r, http.StatusInternalServerError, "internal_error", "failed to resolve project access")
+			return
+		}
+	}
+
+	snapshot, err := h.Queries.ListWorkspaceAgentTaskSnapshot(r.Context(), caller.WorkspaceID)
+	if err != nil {
+		publicapiv1.WriteProblem(w, r, http.StatusInternalServerError, "internal_error", "failed to list active tasks")
+		return
+	}
+
+	candidates := make([]db.AgentTaskQueue, 0)
+	seenIssueIDs := make(map[string]struct{})
+	issueUUIDs := make([]pgtype.UUID, 0)
+	for _, task := range snapshot {
+		if !isActivePluginTaskStatus(task.Status) {
+			continue
+		}
+		// Only issue tasks are exposed here: private chat tasks and autopilot
+		// runs have separate visibility boundaries.
+		if !task.IssueID.Valid || task.ChatSessionID.Valid || task.AutopilotRunID.Valid {
+			continue
+		}
+		if _, visible := allowed[uuidToString(task.AgentID)]; !visible {
+			continue
+		}
+		if caller.IssueScope.Valid && uuidToString(task.IssueID) != uuidToString(caller.IssueScope) {
+			continue
+		}
+		candidates = append(candidates, task)
+		iid := uuidToString(task.IssueID)
+		if _, exists := seenIssueIDs[iid]; !exists {
+			seenIssueIDs[iid] = struct{}{}
+			issueUUIDs = append(issueUUIDs, task.IssueID)
+		}
+	}
+
+	issuesByID, err := h.loadPluginIssuesByIDs(r.Context(), caller.WorkspaceID, issueUUIDs)
+	if err != nil {
+		publicapiv1.WriteProblem(w, r, http.StatusInternalServerError, "internal_error", "failed to load active task issues")
+		return
+	}
+
+	visibleIssueIDs := make([]pgtype.UUID, 0, len(issueUUIDs))
+	visibleIssueSet := make(map[string]struct{}, len(issueUUIDs))
+	for _, id := range issueUUIDs {
+		iid := uuidToString(id)
+		issue, exists := issuesByID[iid]
+		if !exists {
+			continue
+		}
+		if !hidden.CanSeeProject(issue.ProjectID) {
+			continue
+		}
+		visibleIssueSet[iid] = struct{}{}
+		visibleIssueIDs = append(visibleIssueIDs, id)
+	}
+
+	tasks := make([]publicapiv1.ActiveTask, 0, len(candidates))
+	for _, task := range candidates {
+		iid := uuidToString(task.IssueID)
+		if _, visible := visibleIssueSet[iid]; !visible {
+			continue
+		}
+		var startedAt *string
+		if task.StartedAt.Valid {
+			formatted := task.StartedAt.Time.UTC().Format(timeFormatRFC3339)
+			startedAt = &formatted
+		}
+		tasks = append(tasks, publicapiv1.ActiveTask{
+			ID:        uuidToString(task.ID),
+			AgentID:   uuidToString(task.AgentID),
+			IssueID:   iid,
+			Status:    task.Status,
+			StartedAt: startedAt,
+			CreatedAt: task.CreatedAt.Time.UTC().Format(timeFormatRFC3339),
+		})
+	}
+
+	issues := make([]publicapiv1.ActiveTaskIssue, 0)
+	if hasGrantedScope(caller.Scopes, plugincontract.ScopeIssuesRead) && len(visibleIssueIDs) > 0 {
+		prefix := ""
+		if workspace, err := h.Queries.GetWorkspace(r.Context(), caller.WorkspaceID); err == nil {
+			prefix = workspace.IssuePrefix
+		}
+		participantMap, err := h.loadIssueParticipantAgentIDs(r.Context(), caller.WorkspaceID, visibleIssueIDs)
+		if err != nil {
+			publicapiv1.WriteProblem(w, r, http.StatusInternalServerError, "internal_error", "failed to load issue participants")
+			return
+		}
+		issues = make([]publicapiv1.ActiveTaskIssue, 0, len(visibleIssueIDs))
+		for _, id := range visibleIssueIDs {
+			iid := uuidToString(id)
+			row := issuesByID[iid]
+			pSet := make(map[string]struct{})
+			for aid := range participantMap[iid] {
+				if _, ok := allowed[aid]; ok {
+					pSet[aid] = struct{}{}
+				}
+			}
+			if row.AssigneeType.Valid && row.AssigneeType.String == "agent" && row.AssigneeID.Valid {
+				aid := uuidToString(row.AssigneeID)
+				if _, ok := allowed[aid]; ok {
+					pSet[aid] = struct{}{}
+				}
+			}
+			for _, task := range tasks {
+				if task.IssueID == iid {
+					pSet[task.AgentID] = struct{}{}
+				}
+			}
+			participants := make([]string, 0, len(pSet))
+			for aid := range pSet {
+				participants = append(participants, aid)
+			}
+			sort.Strings(participants)
+			identifier := fmt.Sprintf("%s-%d", prefix, row.Number)
+			if prefix == "" {
+				identifier = iid
+			}
+			issues = append(issues, publicapiv1.ActiveTaskIssue{
+				ID:                  iid,
+				Identifier:          identifier,
+				Title:               row.Title,
+				Status:              row.Status,
+				Priority:            row.Priority,
+				AssigneeType:        textToPtr(row.AssigneeType),
+				AssigneeID:          uuidToPtr(row.AssigneeID),
+				ParticipantAgentIDs: participants,
+			})
+		}
+	}
+
+	writeJSON(w, http.StatusOK, publicapiv1.ActiveTaskListResponse{
+		Tasks:  tasks,
+		Issues: issues,
+	})
 }

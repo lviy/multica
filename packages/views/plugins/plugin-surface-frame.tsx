@@ -20,6 +20,8 @@ interface PluginSurfaceFrameProps {
   className?: string;
   /** Fill the parent container's height instead of sizing from ui.resize messages. */
   fillHeight?: boolean;
+  /** Host-mediated navigation when a surface asks to open an issue in this workspace. */
+  onNavigate?: (issueRef: string) => void;
 }
 
 /**
@@ -36,6 +38,7 @@ export function PluginSurfaceFrame({
   issueId,
   className,
   fillHeight = false,
+  onNavigate,
 }: PluginSurfaceFrameProps) {
   const frameRef = useRef<HTMLIFrameElement>(null);
   const anchorRef = useRef<HTMLDivElement>(null);
@@ -66,6 +69,9 @@ export function PluginSurfaceFrame({
   const failed = failedSurfaceInstance === surfaceInstance;
   const navigated = navigatedSurfaceInstance === surfaceInstance;
 
+  const onNavigateRef = useRef(onNavigate);
+  onNavigateRef.current = onNavigate;
+
   // One bridge per rendered document. srcDoc changing reloads the frame — and
   // therefore restarts the guest's handshake — so the old bridge is finished:
   // close() is terminal, and reusing a closed one across a document change is
@@ -76,6 +82,7 @@ export function PluginSurfaceFrame({
       bridgeToken: launch?.bridge_token ?? "",
       issueId,
       onResize: fillHeight ? undefined : setHeight,
+      onNavigate: (issueRef) => onNavigateRef.current?.(issueRef),
     }),
     [installation.id, launch?.bridge_token, issueId, fillHeight],
   );

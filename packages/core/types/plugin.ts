@@ -19,12 +19,13 @@ export interface PluginConfigField {
   multiline?: boolean;
 }
 
-export type PluginSurfaceType = "issue_panel" | "sidebar_panel" | "modal";
+export type PluginSurfaceType = "issue_panel" | "sidebar_panel" | "workspace_page" | "modal";
 
 export interface PluginSurface {
   key: string;
   type: PluginSurfaceType | string;
   name: string;
+  icon?: string;
   entry: string;
   platforms?: string[];
 }

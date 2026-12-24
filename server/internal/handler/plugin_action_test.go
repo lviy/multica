@@ -436,3 +436,233 @@ func createIssueInForeignWorkspace(t *testing.T) string {
 	})
 	return issueID
 }
+
+func TestPluginAgentsRequiresScopeAndListsVisibleAgents(t *testing.T) {
+	if testHandler == nil {
+		t.Skip("database not available")
+	}
+	noScopeInstall := installPluginForAction(t, []string{"issues:read"})
+	denied := httptest.NewRecorder()
+	testHandler.ListPluginAgents(denied, pluginActionRequest(http.MethodGet, "/v1/agents", noScopeInstall, nil, nil))
+	if denied.Code != http.StatusForbidden {
+		t.Fatalf("missing agents:read status=%d body=%s, want 403", denied.Code, denied.Body.String())
+	}
+
+	installationID := installPluginForAction(t, []string{"agents:read"})
+	ctx := context.Background()
+	var runtimeID string
+	if err := testPool.QueryRow(ctx,
+		`INSERT INTO agent_runtime (workspace_id, name, provider, status, runtime_mode)
+		 VALUES ($1, 'plugin-agents-rt', 'claude', 'online', 'local') RETURNING id`,
+		testWorkspaceID,
+	).Scan(&runtimeID); err != nil {
+		t.Fatalf("seed runtime: %v", err)
+	}
+	var publicAgentID, privateAgentID string
+	if err := testPool.QueryRow(ctx,
+		`INSERT INTO agent (workspace_id, name, runtime_id, owner_id, permission_mode, kind, avatar_url)
+		 VALUES ($1, 'Studio Public Bot', $2, $3, 'public_to', 'user', 'emoji:🤖') RETURNING id`,
+		testWorkspaceID, runtimeID, testUserID,
+	).Scan(&publicAgentID); err != nil {
+		t.Fatalf("seed public agent: %v", err)
+	}
+	if err := testPool.QueryRow(ctx,
+		`INSERT INTO agent (workspace_id, name, runtime_id, owner_id, permission_mode, kind)
+		 VALUES ($1, 'Studio Private Bot', $2, $3, 'private', 'user') RETURNING id`,
+		testWorkspaceID, runtimeID, testUserID,
+	).Scan(&privateAgentID); err != nil {
+		t.Fatalf("seed private agent: %v", err)
+	}
+	var plainMemberID string
+	if err := testPool.QueryRow(ctx,
+		`INSERT INTO "user" (name, email) VALUES ('Plain Studio Member', $1) RETURNING id`,
+		"plain-studio-"+publicAgentID+"@multica.test",
+	).Scan(&plainMemberID); err != nil {
+		t.Fatalf("seed plain member user: %v", err)
+	}
+	if _, err := testPool.Exec(ctx,
+		`INSERT INTO member (workspace_id, user_id, role) VALUES ($1, $2, 'member')`,
+		testWorkspaceID, plainMemberID,
+	); err != nil {
+		t.Fatalf("seed plain member: %v", err)
+	}
+	t.Cleanup(func() {
+		testPool.Exec(context.Background(), `DELETE FROM agent WHERE id IN ($1, $2)`, publicAgentID, privateAgentID)
+		testPool.Exec(context.Background(), `DELETE FROM agent_runtime WHERE id = $1`, runtimeID)
+		testPool.Exec(context.Background(), `DELETE FROM member WHERE workspace_id = $1 AND user_id = $2`, testWorkspaceID, plainMemberID)
+		testPool.Exec(context.Background(), `DELETE FROM "user" WHERE id = $1`, plainMemberID)
+	})
+
+	req := pluginActionRequest(http.MethodGet, "/v1/agents", installationID, nil, nil)
+	req.Header.Set("X-User-ID", plainMemberID)
+	rec := httptest.NewRecorder()
+	testHandler.ListPluginAgents(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("ListPluginAgents status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var body publicapiv1.AgentListResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode agents: %v", err)
+	}
+	foundPublic, foundPrivate := false, false
+	for _, a := range body.Agents {
+		if a.ID == publicAgentID {
+			foundPublic = true
+		}
+		if a.ID == privateAgentID {
+			foundPrivate = true
+		}
+	}
+	if !foundPublic {
+		t.Fatalf("expected public agent %s in response: %+v", publicAgentID, body.Agents)
+	}
+	if foundPrivate {
+		t.Fatalf("private agent %s leaked to plain member", privateAgentID)
+	}
+}
+
+func TestPluginActiveTasksReturnsRoomsParticipantsAndRespectsPrivacy(t *testing.T) {
+	if testHandler == nil {
+		t.Skip("database not available")
+	}
+	noScopeInstall := installPluginForAction(t, []string{"issues:read"})
+	denied := httptest.NewRecorder()
+	testHandler.ListPluginActiveTasks(denied, pluginActionRequest(http.MethodGet, "/v1/tasks/active", noScopeInstall, nil, nil))
+	if denied.Code != http.StatusForbidden {
+		t.Fatalf("missing tasks:read status=%d body=%s, want 403", denied.Code, denied.Body.String())
+	}
+
+	installationID := installPluginForAction(t, []string{"tasks:read", "issues:read"})
+	ctx := context.Background()
+	var runtimeID, runnerAgentID, participantAgentID string
+	if err := testPool.QueryRow(ctx,
+		`INSERT INTO agent_runtime (workspace_id, name, provider, status, runtime_mode)
+		 VALUES ($1, 'studio-active-rt', 'claude', 'online', 'local') RETURNING id`,
+		testWorkspaceID,
+	).Scan(&runtimeID); err != nil {
+		t.Fatalf("seed runtime: %v", err)
+	}
+	if err := testPool.QueryRow(ctx,
+		`INSERT INTO agent (workspace_id, name, runtime_id, owner_id, permission_mode, kind)
+		 VALUES ($1, 'Runner Bot', $2, $3, 'public_to', 'user') RETURNING id`,
+		testWorkspaceID, runtimeID, testUserID,
+	).Scan(&runnerAgentID); err != nil {
+		t.Fatalf("seed runner agent: %v", err)
+	}
+	if err := testPool.QueryRow(ctx,
+		`INSERT INTO agent (workspace_id, name, runtime_id, owner_id, permission_mode, kind)
+		 VALUES ($1, 'Reviewer Bot', $2, $3, 'public_to', 'user') RETURNING id`,
+		testWorkspaceID, runtimeID, testUserID,
+	).Scan(&participantAgentID); err != nil {
+		t.Fatalf("seed participant agent: %v", err)
+	}
+	issueID := createTestIssue(t, "Pixel studio active room", "in_progress", "high")
+	var privateProjectID, privateIssueID string
+	if err := testPool.QueryRow(ctx,
+		`INSERT INTO project (workspace_id, title, status, priority, visibility, creator_type, creator_id)
+		 VALUES ($1, 'Secret Studio Project', 'in_progress', 'none', 'private', 'member', $2) RETURNING id`,
+		testWorkspaceID, testUserID,
+	).Scan(&privateProjectID); err != nil {
+		t.Fatalf("seed private project: %v", err)
+	}
+	if err := testPool.QueryRow(ctx,
+		`INSERT INTO issue (workspace_id, title, status, priority, project_id, creator_type, creator_id)
+		 VALUES ($1, 'Secret task', 'in_progress', 'none', $2, 'member', $3) RETURNING id`,
+		testWorkspaceID, privateProjectID, testUserID,
+	).Scan(&privateIssueID); err != nil {
+		t.Fatalf("seed private issue: %v", err)
+	}
+	var runningTaskID, privateTaskID string
+	if err := testPool.QueryRow(ctx,
+		`INSERT INTO agent_task_queue (agent_id, runtime_id, issue_id, status, started_at)
+		 VALUES ($1, $2, $3, 'running', now()) RETURNING id`,
+		runnerAgentID, runtimeID, issueID,
+	).Scan(&runningTaskID); err != nil {
+		t.Fatalf("seed running task: %v", err)
+	}
+	if err := testPool.QueryRow(ctx,
+		`INSERT INTO agent_task_queue (agent_id, runtime_id, issue_id, status, started_at)
+		 VALUES ($1, $2, $3, 'running', now()) RETURNING id`,
+		runnerAgentID, runtimeID, privateIssueID,
+	).Scan(&privateTaskID); err != nil {
+		t.Fatalf("seed private task: %v", err)
+	}
+	if _, err := testPool.Exec(ctx,
+		`INSERT INTO comment (issue_id, workspace_id, author_type, author_id, content, type)
+		 VALUES ($1, $2, 'agent', $3, 'reviewed!', 'comment')`,
+		issueID, testWorkspaceID, participantAgentID,
+	); err != nil {
+		t.Fatalf("seed participant comment: %v", err)
+	}
+	var plainMemberID string
+	if err := testPool.QueryRow(ctx,
+		`INSERT INTO "user" (name, email) VALUES ('Plain Active Member', $1) RETURNING id`,
+		"plain-active-"+runningTaskID+"@multica.test",
+	).Scan(&plainMemberID); err != nil {
+		t.Fatalf("seed plain member: %v", err)
+	}
+	if _, err := testPool.Exec(ctx,
+		`INSERT INTO member (workspace_id, user_id, role) VALUES ($1, $2, 'member')`,
+		testWorkspaceID, plainMemberID,
+	); err != nil {
+		t.Fatalf("seed plain member row: %v", err)
+	}
+	t.Cleanup(func() {
+		testPool.Exec(context.Background(), `DELETE FROM agent_task_queue WHERE id IN ($1, $2)`, runningTaskID, privateTaskID)
+		testPool.Exec(context.Background(), `DELETE FROM comment WHERE issue_id = $1`, issueID)
+		testPool.Exec(context.Background(), `DELETE FROM issue WHERE id = $1`, privateIssueID)
+		testPool.Exec(context.Background(), `DELETE FROM project WHERE id = $1`, privateProjectID)
+		testPool.Exec(context.Background(), `DELETE FROM agent WHERE id IN ($1, $2)`, runnerAgentID, participantAgentID)
+		testPool.Exec(context.Background(), `DELETE FROM agent_runtime WHERE id = $1`, runtimeID)
+		testPool.Exec(context.Background(), `DELETE FROM member WHERE workspace_id = $1 AND user_id = $2`, testWorkspaceID, plainMemberID)
+		testPool.Exec(context.Background(), `DELETE FROM "user" WHERE id = $1`, plainMemberID)
+	})
+
+	req := pluginActionRequest(http.MethodGet, "/v1/tasks/active", installationID, nil, nil)
+	req.Header.Set("X-User-ID", plainMemberID)
+	rec := httptest.NewRecorder()
+	testHandler.ListPluginActiveTasks(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("ListPluginActiveTasks status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var body publicapiv1.ActiveTaskListResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode active tasks: %v", err)
+	}
+	foundPublicTask := false
+	for _, task := range body.Tasks {
+		if task.ID == runningTaskID {
+			foundPublicTask = true
+		}
+		if task.ID == privateTaskID || task.IssueID == privateIssueID {
+			t.Fatalf("private project task leaked to plain member: %+v", task)
+		}
+	}
+	if !foundPublicTask {
+		t.Fatalf("expected running task %s in response: %+v", runningTaskID, body.Tasks)
+	}
+	var foundIssue *publicapiv1.ActiveTaskIssue
+	for i := range body.Issues {
+		if body.Issues[i].ID == privateIssueID {
+			t.Fatalf("private project issue leaked to plain member: %+v", body.Issues[i])
+		}
+		if body.Issues[i].ID == issueID {
+			foundIssue = &body.Issues[i]
+		}
+	}
+	if foundIssue == nil {
+		t.Fatalf("expected active issue %s in response: %+v", issueID, body.Issues)
+	}
+	hasRunner, hasParticipant := false, false
+	for _, aid := range foundIssue.ParticipantAgentIDs {
+		if aid == runnerAgentID {
+			hasRunner = true
+		}
+		if aid == participantAgentID {
+			hasParticipant = true
+		}
+	}
+	if !hasRunner || !hasParticipant {
+		t.Fatalf("participant_agent_ids = %v, want both %s and %s", foundIssue.ParticipantAgentIDs, runnerAgentID, participantAgentID)
+	}
+}

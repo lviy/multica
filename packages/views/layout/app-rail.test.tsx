@@ -4,7 +4,8 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_APPEARANCE, useAppearanceStore } from "@multica/core/appearance";
 import { configStore } from "@multica/core/config";
-import { DOCS_V1_FLAG } from "@multica/core/feature-flags";
+import { DOCS_V1_FLAG, PLUGINS_V1_FLAG } from "@multica/core/feature-flags";
+import type { PluginInstallation } from "@multica/core/types";
 import { useRailOrderStore } from "@multica/core/navigation";
 import {
   DEFAULT_SIDEBAR_INBOX_SETTINGS,
@@ -25,6 +26,7 @@ const state = vi.hoisted(() => ({
   chatSessions: [] as { id: string; unread_count?: number }[],
   chat: { activeSessionId: null as string | null, isOpen: false },
   stuck: [] as unknown[],
+  plugins: [] as PluginInstallation[],
   desktop: false,
   markAllInboxRead: vi.fn(),
   markAllChatsRead: vi.fn(),
@@ -83,6 +85,12 @@ vi.mock("@multica/core/chat/queries", () => ({
     queryFn: async () => state.chatSessions,
   }),
 }));
+vi.mock("@multica/core/plugins", () => ({
+  pluginInstallationsOptions: (wsId: string) => ({
+    queryKey: ["plugins", wsId, "installations"],
+    queryFn: async () => ({ plugins: state.plugins }),
+  }),
+}));
 // Callable-store shape (selectorFn + getState) per the repo testing rules.
 vi.mock("@multica/core/chat", () => ({
   useChatStore: Object.assign(
@@ -118,6 +126,7 @@ function renderRail(children?: ReactNode, rail: ReactNode = <AppRail />) {
     defaultOptions: { queries: { retry: false, staleTime: Infinity } },
   });
   client.setQueryData(["chat", "ws-1", "sessions"], state.chatSessions);
+  client.setQueryData(["plugins", "ws-1", "installations"], { plugins: state.plugins });
   if (state.inboxItems) client.setQueryData(["inbox", "ws-1", "list"], state.inboxItems);
   const tree = () => (
     <QueryClientProvider client={client}>
@@ -151,6 +160,7 @@ beforeEach(() => {
   state.chatSessions = [];
   state.chat = { activeSessionId: null, isOpen: false };
   state.stuck = [];
+  state.plugins = [];
   state.desktop = false;
   state.markAllInboxRead.mockReset();
   state.markAllChatsRead.mockReset();
@@ -492,3 +502,55 @@ function PeekReader({ onPeek }: { onPeek: (space: string | null) => void }) {
   onPeek(useAppShell()?.peekSpace ?? null);
   return null;
 }
+
+describe("AppRail workspace_page plugins", () => {
+  it("renders enabled workspace_page plugin items on the left rail and highlights the active route", () => {
+    configStore.getState().setFeatureFlags({ [DOCS_V1_FLAG]: true, [PLUGINS_V1_FLAG]: true });
+    state.plugins = [
+      {
+        id: "inst-studio",
+        plugin_key: "lviylab.pixel-studio",
+        name: "工作室",
+        version: "1.0.0",
+        package_version_id: "ver-1",
+        enabled: true,
+        granted_scopes: ["tasks:read", "issues:read", "agents:read"],
+        config_schema: [],
+        config: {},
+        configured_secrets: [],
+        surfaces: [
+          { key: "studio", type: "workspace_page", name: "工作室", icon: "gamepad", entry: "ui/main.js", platforms: ["web", "desktop"] },
+        ],
+        hooks: [],
+        resources: [],
+        created_at: "2026-12-24T00:00:00Z",
+        updated_at: "2026-12-24T00:00:00Z",
+      },
+      {
+        id: "inst-disabled",
+        plugin_key: "lviylab.disabled-page",
+        name: "已禁用",
+        version: "1.0.0",
+        package_version_id: "ver-2",
+        enabled: false,
+        granted_scopes: ["tasks:read"],
+        config_schema: [],
+        config: {},
+        configured_secrets: [],
+        surfaces: [{ key: "off", type: "workspace_page", name: "已禁用", entry: "ui/main.js" }],
+        hooks: [],
+        resources: [],
+        created_at: "2026-12-24T00:00:00Z",
+        updated_at: "2026-12-24T00:00:00Z",
+      },
+    ];
+    state.pathname = "/acme/plugins/inst-studio/studio";
+
+    renderRail();
+    const studioLink = link("/acme/plugins/inst-studio/studio");
+    expect(studioLink).not.toBeNull();
+    expect(studioLink?.textContent).toContain("工作室");
+    expect(studioLink?.getAttribute("aria-current")).toBe("page");
+    expect(link("/acme/plugins/inst-disabled/off")).toBeNull();
+  });
+});

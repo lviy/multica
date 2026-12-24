@@ -162,4 +162,30 @@ describe("surface bridge", () => {
     await portDrain();
     expect(mockCall).toHaveBeenCalledTimes(1);
   });
+
+  it("allows workspace agent and active task reads", async () => {
+    const { port } = connectedBridge();
+    port.postMessage({ id: "a1", kind: "action", method: "GET", path: "/agents" });
+    port.postMessage({ id: "t1", kind: "action", method: "GET", path: "/tasks/active" });
+
+    await vi.waitFor(() => expect(mockCall).toHaveBeenCalledTimes(2));
+    expect(mockCall).toHaveBeenCalledWith("installation-1", expect.objectContaining({ method: "GET", path: "/agents" }));
+    expect(mockCall).toHaveBeenCalledWith("installation-1", expect.objectContaining({ method: "GET", path: "/tasks/active" }));
+  });
+
+  it("forwards safe ui.navigate issue refs and ignores unsafe ones", async () => {
+    const navigated: string[] = [];
+    const { port, posted } = connectedBridge({
+      installationId: "installation-1",
+      bridgeToken: TOKEN,
+      onNavigate: (ref) => navigated.push(ref),
+    });
+    port.postMessage({ id: "n1", kind: "ui.navigate", issueRef: "LVIY-723" });
+    port.postMessage({ id: "n2", kind: "ui.navigate", issueRef: "../other-workspace/issues/1" });
+    port.postMessage({ id: "n3", kind: "ui.navigate", issueRef: "https://evil.example" });
+    port.postMessage({ id: "n4", kind: "ui.navigate", issueRef: "a/b" });
+    await answered(port, posted);
+
+    expect(navigated).toEqual(["LVIY-723"]);
+  });
 });

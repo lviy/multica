@@ -1,7 +1,7 @@
 import { DocsHomePage } from "@multica/views/docs";
 import { DocRoute, DocHistoryRoute, DocFolderRoute } from "./pages/doc-pages";
 import { useLayoutEffect } from "react";
-import { createMemoryRouter, Outlet, useLocation } from "react-router-dom";
+import { createMemoryRouter, Outlet, useLocation, useParams } from "react-router-dom";
 import type { RouteObject } from "react-router-dom";
 import { IssueDetailPage } from "./pages/issue-detail-page";
 import { ProjectDetailPage } from "./pages/project-detail-page";
@@ -33,6 +33,7 @@ import { AllViewsPage } from "@multica/views/issue-views";
 import { InboxPage } from "@multica/views/inbox";
 import { ChatPage } from "@multica/views/chat";
 import { SettingsPage } from "@multica/views/settings";
+import { PluginWorkspacePage } from "@multica/views/plugins";
 import { useT } from "@multica/views/i18n";
 import { Download, Server } from "@multica/ui/icons";
 import { DaemonSettingsTab } from "./components/daemon-settings-tab";
@@ -41,6 +42,11 @@ import { WorkspaceRouteLayout } from "./components/workspace-route-layout";
 import { DesktopRouteErrorPage } from "./components/route-error-page";
 import { IssueViewUrlSync } from "./platform/issue-view-tabs";
 import { useRenderedRouteStore } from "./stores/rendered-route-store";
+
+function DesktopPluginWorkspaceRoute() {
+  const { installationId = "", surfaceKey = "" } = useParams();
+  return <PluginWorkspacePage installationId={installationId} surfaceKey={surfaceKey} />;
+}
 
 const WORKSPACE_VIEW_SCOPE = { scope_type: "workspace" } as const;
 const MY_VIEW_SCOPE = { scope_type: "my" } as const;
@@ -171,6 +177,7 @@ export const appRoutes: RouteObject[] = [
           { path: "skills/:id", element: <SkillDetailPage /> },
           { path: "apps", element: <AppsPage /> },
           { path: "apps/:slug", element: <AppDetailPage /> },
+          { path: "plugins/:installationId/:surfaceKey", element: <DesktopPluginWorkspaceRoute /> },
           { path: "agents", element: <DesktopAgentsPage /> },
           { path: "agents/new", element: <DesktopChooseRuntimePage /> },
           { path: "agents/new/done/:agentId", element: <AgentCreatedPage /> },

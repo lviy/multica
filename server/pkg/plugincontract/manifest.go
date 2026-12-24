@@ -42,10 +42,22 @@ const (
 
 // Surface types. A surface is an iframe the host mounts at a fixed location.
 const (
-	SurfaceIssuePanel   = "issue_panel"
-	SurfaceSidebarPanel = "sidebar_panel"
-	SurfaceModal        = "modal"
+	SurfaceIssuePanel    = "issue_panel"
+	SurfaceSidebarPanel  = "sidebar_panel"
+	SurfaceWorkspacePage = "workspace_page"
+	SurfaceModal         = "modal"
 )
+
+// ValidSurfaceIcons is the closed allowlist of built-in icon names a surface
+// may request for host-rendered chrome (such as a workspace_page rail item).
+var validSurfaceIcons = map[string]bool{
+	"plug":        true,
+	"gamepad":     true,
+	"building":    true,
+	"sparkles":    true,
+	"monitor":     true,
+	"layout-grid": true,
+}
 
 // Hook triggers. Declaring a trigger says who may invoke the hook, never what
 // the hook does. `event` and `schedule` are asynchronous, and neither blocks a
@@ -204,6 +216,7 @@ type Surface struct {
 	Key       string   `json:"key"`
 	Type      string   `json:"type"`
 	Name      string   `json:"name"`
+	Icon      string   `json:"icon,omitempty"`
 	Entry     string   `json:"entry"`
 	Platforms []string `json:"platforms,omitempty"`
 }
@@ -565,9 +578,12 @@ func (m Manifest) validateContributions() error {
 		}
 		surfaceKeys[surface.Key] = true
 		switch surface.Type {
-		case SurfaceIssuePanel, SurfaceSidebarPanel, SurfaceModal:
+		case SurfaceIssuePanel, SurfaceSidebarPanel, SurfaceWorkspacePage, SurfaceModal:
 		default:
 			return fmt.Errorf("%s.type is unsupported: %q", field, surface.Type)
+		}
+		if surface.Icon != "" && !validSurfaceIcons[surface.Icon] {
+			return fmt.Errorf("%s.icon is unsupported: %q", field, surface.Icon)
 		}
 		if err := validateDisplayText(field+".name", surface.Name, 160); err != nil {
 			return err
