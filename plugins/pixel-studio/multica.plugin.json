@@ -1,0 +1,21 @@
+{
+  "manifest_version": 1,
+  "key": "lviylab.pixel-studio",
+  "name": "工作室",
+  "description": "用像素房间实时展示工作区里运行中的任务与 Agent。",
+  "version": "1.0.0",
+  "author": { "name": "lviylab" },
+  "scopes": ["tasks:read", "issues:read", "agents:read", "storage:workspace"],
+  "contributes": {
+    "surfaces": [
+      {
+        "key": "studio",
+        "type": "workspace_page",
+        "name": "工作室",
+        "icon": "gamepad",
+        "entry": "ui/main.js",
+        "platforms": ["web", "desktop"]
+      }
+    ]
+  }
+}
