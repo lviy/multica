@@ -446,7 +446,7 @@ test("manifest declares the workspace surface and entry remains a classic script
   assert.equal(manifest.manifest_version, 1);
   assert.equal(manifest.key, "lviylab.pixel-studio");
   assert.equal(manifest.name, "工作室");
-  assert.equal(manifest.version, "2.0.0");
+  assert.equal(manifest.version, "2.0.1");
   assert.deepEqual(manifest.author, { name: "lviylab" });
   assert.deepEqual(manifest.scopes, ["tasks:read", "issues:read", "agents:read", "storage:workspace"]);
   assert.deepEqual(manifest.contributes.surfaces, [
@@ -708,4 +708,8 @@ test("renders full 2.5D isometric voxel diorama on active rooms and empty lounge
   const loungeCanvases = empty.document.canvases.filter((c) => c.className.includes("empty-diorama"));
   assert.equal(loungeCanvases.length, 1);
   assert.ok(loungeCanvases[0].drawOps > 120, `expected >120 lounge 2.5D drawOps, got ${loungeCanvases[0].drawOps}`);
+
+  const styleText = active.document.head.children.map((n) => n.textContent || "").join("\n");
+  assert.match(styleText, /\.rooms\s*\{[^}]*auto-fill[^}]*360px/);
+  assert.match(styleText, /\.room\s*\{[^}]*max-width:\s*360px/);
 });
