@@ -104,20 +104,51 @@ func (s *PluginService) PublishLocalBundle(ctx context.Context, workspaceID, use
 	return s.publish(ctx, workspaceID, userID, bundle, true)
 }
 
+func (s *PluginService) findLocalPluginDir(pluginKey string) (string, bool) {
+	if s.LocalDir == "" || pluginKey == "" {
+		return "", false
+	}
+	if !strings.ContainsAny(pluginKey, `/\`) && !strings.HasPrefix(pluginKey, ".") {
+		if _, err := os.Stat(filepath.Join(s.LocalDir, pluginKey, plugincontract.ManifestFilename)); err == nil {
+			return pluginKey, true
+		}
+	}
+	entries, err := os.ReadDir(s.LocalDir)
+	if err != nil {
+		return "", false
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if !entry.IsDir() || strings.HasPrefix(name, ".") {
+			continue
+		}
+		raw, err := s.readLocalFile(name, plugincontract.ManifestFilename)
+		if err != nil {
+			continue
+		}
+		var header struct {
+			Key string `json:"key"`
+		}
+		if err := json.Unmarshal(raw, &header); err == nil && header.Key == pluginKey {
+			return name, true
+		}
+	}
+	return "", false
+}
+
 // SyncLocalInstallation automatically publishes and upgrades an already-installed
-// plugin from MULTICA_PLUGIN_DIR/<plugin_key> when MULTICA_PLUGIN_AUTO_SYNC=true
-// and local files changed. It refuses to silently upgrade if the updated manifest
-// requests any new scope beyond installation.GrantedScopes, and leaves the
-// running installation untouched if local edits are temporarily invalid.
+// plugin from MULTICA_PLUGIN_DIR when MULTICA_PLUGIN_AUTO_SYNC=true and local
+// files changed. It matches either MULTICA_PLUGIN_DIR/<plugin_key> or any
+// immediate subdirectory whose multica.plugin.json declares the same key. It
+// refuses to silently upgrade if the updated manifest requests any new scope
+// beyond installation.GrantedScopes, and leaves the running installation
+// untouched if local edits are temporarily invalid.
 func (s *PluginService) SyncLocalInstallation(ctx context.Context, installation db.PluginInstallation) (db.PluginInstallation, error) {
 	if !s.AutoSyncLocal || s.LocalDir == "" || !installation.Enabled {
 		return installation, nil
 	}
-	dirName := installation.PluginKey
-	if dirName == "" || strings.ContainsAny(dirName, `/\`) || strings.HasPrefix(dirName, ".") {
-		return installation, nil
-	}
-	if _, err := os.Stat(filepath.Join(s.LocalDir, dirName, plugincontract.ManifestFilename)); err != nil {
+	dirName, ok := s.findLocalPluginDir(installation.PluginKey)
+	if !ok {
 		return installation, nil
 	}
 

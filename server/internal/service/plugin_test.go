@@ -442,4 +442,14 @@ func TestSyncLocalInstallationGuards(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("resolves namespaced plugin key inside short directory name", func(t *testing.T) {
+		dirName, ok := svc.findLocalPluginDir("com.example.hello")
+		if !ok || dirName != "other-key" {
+			t.Fatalf("findLocalPluginDir(com.example.hello) = (%q, %v), want (other-key, true)", dirName, ok)
+		}
+		if _, ok := svc.findLocalPluginDir("com.example.missing"); ok {
+			t.Fatal("findLocalPluginDir should return false for unknown plugin keys")
+		}
+	})
 }
