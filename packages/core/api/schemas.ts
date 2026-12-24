@@ -359,6 +359,7 @@ export const EMPTY_PLUGIN_PACKAGE: PluginPackage = {
 /** A malformed launch becomes unavailable, never a partly trusted frame. */
 export const PluginSurfaceLaunchSchema = z.object({
   url: z.string().default(""),
+  document: z.string().optional(),
   bridge_token: z.string().default(""),
   version: z.string().default(""),
   digest: z.string().default(""),

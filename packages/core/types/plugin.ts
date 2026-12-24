@@ -162,7 +162,9 @@ export interface PluginPackageListResponse {
 /** One short-lived, installation-bound launch of a hosted surface. */
 export interface PluginSurfaceLaunch {
   /** Multica's cookie-free content URL, never the plugin author's server. */
-  url: string;
+  url?: string;
+  /** Optional inline sandboxed HTML document for single-origin self-hosted deployments. */
+  document?: string;
   /** Single-use proof the generated document must present to this frame. */
   bridge_token: string;
   version: string;

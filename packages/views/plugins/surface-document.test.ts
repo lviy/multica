@@ -61,5 +61,18 @@ describe("plugin surface frame document", () => {
 
   it("rejects a non-HTTP launch", () => {
     expect(() => buildSurfaceFrameDocument({ url: "javascript:alert(1)", bridgeToken: "proof" })).toThrow();
+    expect(() => buildSurfaceFrameDocument({ bridgeToken: "proof" })).toThrow();
+  });
+
+  it("mounts inline srcdoc launches inside an opaque sandbox without external frame-src", () => {
+    const document = buildSurfaceFrameDocument({
+      document: "<!doctype html><html><body></script><script>alert(1)</script></body></html>",
+      bridgeToken: "inline-proof",
+    });
+
+    expect(document).toContain("frame-src 'self'");
+    expect(document).toContain('child.setAttribute("sandbox", "allow-scripts")');
+    expect(document).toContain("child.srcdoc = config.document");
+    expect(document).not.toContain("alert(1)");
   });
 });

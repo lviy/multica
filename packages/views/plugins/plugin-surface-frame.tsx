@@ -52,13 +52,17 @@ export function PluginSurfaceFrame({
   );
 
   const surfaceDocument = useMemo(() => {
-    if (!launch?.url || !launch.bridge_token) return null;
+    if ((!launch?.url && !launch?.document) || !launch.bridge_token) return null;
     try {
-      return buildSurfaceFrameDocument({ url: launch.url, bridgeToken: launch.bridge_token });
+      return buildSurfaceFrameDocument({
+        url: launch.url,
+        document: launch.document,
+        bridgeToken: launch.bridge_token,
+      });
     } catch {
       return null;
     }
-  }, [launch?.url, launch?.bridge_token]);
+  }, [launch?.url, launch?.document, launch?.bridge_token]);
 
   // Terminal state belongs to one rendered document on one issue. Comparing
   // the instance keeps an old failure/navigation from surviving a replacement
