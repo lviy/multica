@@ -71,6 +71,8 @@ describe("plugin surface frame document", () => {
     });
 
     expect(document).toContain("frame-src 'self'");
+    expect(document).toContain("img-src data: blob:");
+    expect(document).toContain("font-src data:");
     expect(document).toContain('child.setAttribute("sandbox", "allow-scripts")');
     expect(document).toContain("child.srcdoc = config.document");
     expect(document).not.toContain("alert(1)");

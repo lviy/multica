@@ -49,11 +49,16 @@ export function buildSurfaceFrameDocument({ url, document: inlineDocument, bridg
   }
 
   let frameSrcDirective: string;
+  let imgSrcDirective = "img-src 'none'";
+  let fontSrcDirective = "font-src 'none'";
   let configPayload: { url?: string; document?: string; bridgeToken: string };
   if (inlineDocument && inlineDocument.length > 0) {
-    // about:srcdoc matches 'self' in W3C CSP3 frame-src checks while the inner
-    // sandbox="allow-scripts" (without allow-same-origin) keeps it opaque.
+    // about:srcdoc inherits the parent wrapper's CSP and intersects it with the
+    // inner <meta> CSP, so img-src / font-src must permit data:/blob: here too
+    // while sandbox="allow-scripts" (without allow-same-origin) keeps it opaque.
     frameSrcDirective = "frame-src 'self'";
+    imgSrcDirective = "img-src data: blob:";
+    fontSrcDirective = "font-src data:";
     configPayload = { document: inlineDocument, bridgeToken };
   } else if (url) {
     const parsed = new URL(url);
@@ -73,8 +78,8 @@ export function buildSurfaceFrameDocument({ url, document: inlineDocument, bridg
     "style-src 'unsafe-inline'",
     frameSrcDirective,
     "connect-src 'none'",
-    "img-src 'none'",
-    "font-src 'none'",
+    imgSrcDirective,
+    fontSrcDirective,
     "object-src 'none'",
     "base-uri 'none'",
     "form-action 'none'",
