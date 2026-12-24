@@ -193,6 +193,9 @@ func (h *Handler) ListPlugins(w http.ResponseWriter, r *http.Request) {
 	}
 	payloads := make([]pluginInstallationResponse, 0, len(installations))
 	for _, installation := range installations {
+		if synced, syncErr := h.PluginService.SyncLocalInstallation(r.Context(), installation); syncErr == nil {
+			installation = synced
+		}
 		payload, err := h.pluginInstallationPayload(r.Context(), installation)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "failed to list Plugins")

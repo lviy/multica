@@ -186,6 +186,9 @@ func (h *Handler) GetPluginSurfaceLaunch(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusForbidden, "this Plugin is disabled")
 		return
 	}
+	if synced, syncErr := h.PluginService.SyncLocalInstallation(r.Context(), installation); syncErr == nil {
+		installation = synced
+	}
 	script, err := h.PluginService.SurfaceScript(r.Context(), installation, chi.URLParam(r, "surfaceKey"))
 	if err != nil {
 		writePluginError(w, err, "failed to load the Plugin surface")

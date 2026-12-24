@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -36,6 +37,12 @@ type PluginService struct {
 	// can publish from without zipping and uploading after every edit. Empty
 	// disables the development publish channel.
 	LocalDir string
+	// AutoSyncLocal is MULTICA_PLUGIN_AUTO_SYNC: opt-in self-host mode that
+	// automatically publishes and upgrades already-installed plugins whose
+	// directory exists under LocalDir whenever local files change, provided the
+	// updated manifest does not request additional scopes.
+	AutoSyncLocal bool
+	localSyncMu   sync.Mutex
 	// DevOrigins is MULTICA_PLUGIN_DEV_ORIGINS: hook endpoint origins an author
 	// may point a plugin at while building one, typically a localhost server.
 	// Empty in every deployment that has not opted in, which is the only reason
@@ -67,11 +74,12 @@ type PluginService struct {
 
 func NewPluginService(queries *db.Queries, txStarter TxStarter) *PluginService {
 	service := &PluginService{
-		Queries:    queries,
-		TxStarter:  txStarter,
-		LocalDir:   strings.TrimSpace(os.Getenv("MULTICA_PLUGIN_DIR")),
-		DevOrigins: parseDevOrigins(os.Getenv("MULTICA_PLUGIN_DEV_ORIGINS")),
-		Host:       plugincontract.HostCapabilities(),
+		Queries:       queries,
+		TxStarter:     txStarter,
+		LocalDir:      strings.TrimSpace(os.Getenv("MULTICA_PLUGIN_DIR")),
+		AutoSyncLocal: strings.EqualFold(strings.TrimSpace(os.Getenv("MULTICA_PLUGIN_AUTO_SYNC")), "true"),
+		DevOrigins:    parseDevOrigins(os.Getenv("MULTICA_PLUGIN_DEV_ORIGINS")),
+		Host:          plugincontract.HostCapabilities(),
 	}
 	service.HookClient = devHookClient(service.DevOrigins, os.Getenv("MULTICA_PLUGIN_DEV_CA"))
 	return service
