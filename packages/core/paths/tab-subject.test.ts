@@ -27,6 +27,12 @@ describe("parseTabSubject", () => {
     ["/acme/autopilots/a1", { kind: "autopilot", id: "a1" }],
     ["/acme/skills/s1", { kind: "skill", id: "s1" }],
     ["/acme/apps/gmail", { kind: "app", slug: "gmail" }],
+    [
+      "/acme/plugins/inst-1/studio",
+      { kind: "pluginPage", installationId: "inst-1", surfaceKey: "studio" },
+    ],
+    ["/acme/plugins", { kind: "unknown" }],
+    ["/acme/plugins/inst-1", { kind: "unknown" }],
     ["/acme/attachments/att1/preview", { kind: "attachment", id: "att1", filename: null }],
     [
       "/acme/attachments/att1/preview?name=report.pdf",
@@ -115,5 +121,8 @@ describe("tabSubjectKey", () => {
     expect(
       tabSubjectKey({ kind: "attachment", id: "a1", filename: "x.pdf" }),
     ).toBe("attachment:a1:x.pdf");
+    expect(
+      tabSubjectKey({ kind: "pluginPage", installationId: "inst-1", surfaceKey: "studio" }),
+    ).toBe("pluginPage:inst-1:studio");
   });
 });

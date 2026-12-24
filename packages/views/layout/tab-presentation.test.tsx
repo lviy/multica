@@ -18,6 +18,7 @@ import {
 import { EMPTY_INBOX_FILTERS } from "@multica/core/inbox/filter-store";
 import { agentListOptions } from "@multica/core/workspace/queries";
 import { runtimeListOptions } from "@multica/core/runtimes/queries";
+import { pluginInstallationsOptions } from "@multica/core/plugins";
 
 // Mutable workspace stub so a test can simulate "workspace not resolved yet".
 const ws = vi.hoisted(() => ({ current: { id: "ws1", slug: "acme" } as { id: string; slug: string } | null }));
@@ -543,5 +544,53 @@ describe("useTabPresentation — restored issue tabs", () => {
     await act(() => qc.invalidateQueries({ queryKey: ["issues", "ws1"] }));
     await waitFor(() => expect(result.current.title).toBe("MUL-7: Changed while offline"));
     expect(result.current.visual).toMatchObject({ status: "done", category: "done" });
+  });
+});
+
+describe("useTabPresentation — pluginPage", () => {
+  it("resolves a plugin workspace page title from cached installations and falls back cleanly", () => {
+    const qc = makeClient();
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={qc}>{children}</QueryClientProvider>
+    );
+    const pending = renderHook(
+      () => useTabPresentation("/acme/plugins/inst-1/studio", "Saved Studio"),
+      { wrapper },
+    );
+    expect(pending.result.current).toMatchObject({
+      visual: { kind: "icon", icon: "Plug" },
+      title: "Saved Studio",
+      titleResolved: false,
+    });
+
+    const unlabeled = renderHook(
+      () => useTabPresentation("/acme/plugins/inst-1/studio"),
+      { wrapper },
+    );
+    expect(unlabeled.result.current).toMatchObject({
+      visual: { kind: "icon", icon: "Plug" },
+      title: "Plugin",
+      titleResolved: false,
+    });
+
+    qc.setQueryData(pluginInstallationsOptions("ws1").queryKey, {
+      plugins: [
+        {
+          id: "inst-1",
+          plugin_key: "lviylab.pixel-studio",
+          name: "Pixel Studio",
+          surfaces: [{ key: "studio", type: "workspace_page", name: "工作室", entry: "ui/main.js" }],
+        },
+      ],
+    } as never);
+    const resolved = renderHook(
+      () => useTabPresentation("/acme/plugins/inst-1/studio", "Saved Studio"),
+      { wrapper },
+    );
+    expect(resolved.result.current).toMatchObject({
+      visual: { kind: "icon", icon: "Plug" },
+      title: "工作室",
+      titleResolved: true,
+    });
   });
 });

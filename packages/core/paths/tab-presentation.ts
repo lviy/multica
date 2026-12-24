@@ -50,6 +50,7 @@ export type TabLabelKey =
   | "docFolder"
   | "skill"
   | "app"
+  | "plugin"
   | "machine"
   | "runtime"
   | "attachment"
@@ -91,6 +92,7 @@ export interface TabEntityData {
   doc?: {title: string};
   docFolder?: {title: string};
   app?: { name: string };
+  pluginPage?: { name: string };
   machine?: { name: string };
   runtime?: { name: string };
   /** Resolved chat session title (already includes the "New chat" fallback). */
@@ -206,6 +208,11 @@ export function resolveTabPresentation(
       return {
         visual: { kind: "icon", icon: "Plug" },
         title: textOr(data.app?.name, "app"),
+      };
+    case "pluginPage":
+      return {
+        visual: { kind: "icon", icon: "Plug" },
+        title: textOr(data.pluginPage?.name, "plugin"),
       };
     case "machine":
       return {

@@ -12,6 +12,7 @@ describe("workspaceSlugForPath", () => {
     expect(workspaceSlugForPath("/dingtalk/issues?filter=mine#comment")).toBe("dingtalk");
     expect(workspaceSlugForPath("/dingtalk/members/member-1")).toBe("dingtalk");
     expect(workspaceSlugForPath("/dingtalk/attachments/file-1/preview")).toBe("dingtalk");
+    expect(workspaceSlugForPath("/dingtalk/plugins/inst-1/studio")).toBe("dingtalk");
     expect(isReservedSlug("dingtalk")).toBe(true);
   });
 

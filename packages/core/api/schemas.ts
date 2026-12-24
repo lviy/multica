@@ -142,6 +142,7 @@ export const PluginSurfaceSchema = z.object({
   key: z.string(),
   type: z.string().default(""),
   name: z.string().default(""),
+  icon: z.string().optional(),
   entry: z.string().default(""),
   platforms: z.array(z.string()).default([]),
 }).loose();

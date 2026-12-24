@@ -717,6 +717,7 @@
 
   async function uploadAvatar(file) {
     if (!state.selected || state.savingAvatar) return;
+    const agentId = state.selected.agentId;
     if (!file.type?.startsWith("image/")) {
       setModalMessage("请选择 PNG、JPEG 或 WebP 图片。");
       return;
@@ -726,9 +727,7 @@
     setModalMessage("正在像素化为 64×64 PNG...");
     try {
       const dataUri = await pixelateImage(file);
-      const next = new Map(state.avatars);
-      next.set(state.selected.agentId, dataUri);
-      await persistAvatars(next, "自定义像素头像已保存。");
+      await persistAvatarUpdate(agentId, dataUri, "自定义像素头像已保存。");
     } catch (error) {
       setModalMessage(error.message || "头像保存失败，请重试。");
     } finally {
@@ -744,10 +743,8 @@
     if (!state.avatars.has(agentId)) return;
     state.savingAvatar = true;
     renderModal();
-    const next = new Map(state.avatars);
-    next.delete(agentId);
     try {
-      await persistAvatars(next, "已恢复默认像素形象。");
+      await persistAvatarUpdate(agentId, null, "已恢复默认像素形象。");
     } catch (error) {
       setModalMessage(error.message || "恢复默认头像失败，请重试。");
     } finally {
@@ -756,7 +753,22 @@
     }
   }
 
-  async function persistAvatars(next, successMessage) {
+  async function persistAvatarUpdate(agentId, dataUriOrNull, successMessage) {
+    // Re-read the latest workspace storage document before writing so concurrent
+    // avatar updates for other agents are preserved instead of overwritten.
+    let base = state.avatars;
+    try {
+      const stored = await call("GET", STORAGE_PATH);
+      base = readAvatarDocument(stored?.value);
+    } catch (error) {
+      if (error.status !== 404) {
+        // Fall back to in-memory map if the pre-read fails transiently.
+      }
+    }
+    const next = new Map(base);
+    if (dataUriOrNull === null) next.delete(agentId);
+    else next.set(agentId, dataUriOrNull);
+
     const value = JSON.stringify({ version: 1, avatars: Object.fromEntries(next) });
     if (byteLength(value) >= STORAGE_WARNING_BYTES) {
       throw new Error("头像数据接近 100 KB 上限，请换用更小的图片或先重置其他头像。");
@@ -809,7 +821,7 @@
   function installStyles() {
     const style = document.createElement("style");
     style.textContent = `
-:root { color-scheme: light dark; }
+:root { color-scheme: dark; }
 [hidden] { display: none !important; }
 * { box-sizing: border-box; }
 html, body, #root { min-height: 100%; }
@@ -829,7 +841,7 @@ button { -webkit-tap-highlight-color: transparent; }
     linear-gradient(rgba(255,255,255,.025) 1px, transparent 1px),
     linear-gradient(90deg, rgba(255,255,255,.025) 1px, transparent 1px),
     radial-gradient(circle at 12% 0%, #34305c 0, transparent 36%),
-    var(--background, #171629);
+    #171629;
   background-size: 24px 24px, 24px 24px, auto, auto;
 }
 .hud {

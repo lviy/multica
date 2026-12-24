@@ -27,6 +27,7 @@ import { runtimeListOptions } from "@multica/core/runtimes/queries";
 import { runtimeDisplayLabel } from "@multica/core/runtimes";
 import { chatSessionsOptions } from "@multica/core/chat/queries";
 import { appCatalogOptions } from "@multica/core/connected-apps";
+import { pluginInstallationsOptions } from "@multica/core/plugins";
 import {
   inboxListOptions,
   archivedInboxPagesOptions,
@@ -75,6 +76,7 @@ const PENDING_RESOURCE_KEYS: ReadonlySet<TabLabelKey> = new Set<TabLabelKey>([
   "doc",
   "docFolder",
   "app",
+  "plugin",
   "machine",
   "runtime",
 ]);
@@ -161,6 +163,10 @@ function useTabEntityData(subject: TabSubject, wsId: string, fetch: boolean): Re
   const runtimes = useQuery({ ...runtimeListOptions(wsId), enabled: false }).data;
   const sessions = useQuery({ ...chatSessionsOptions(wsId), enabled: false }).data;
   const appCatalog = useQuery({ ...appCatalogOptions(wsId), enabled: false }).data;
+  const pluginInstallations = useQuery({
+    ...pluginInstallationsOptions(wsId),
+    enabled: false,
+  }).data;
 
   const data: ResolvedTabEntityData = {};
   switch (subject.kind) {
@@ -193,6 +199,13 @@ function useTabEntityData(subject: TabSubject, wsId: string, fetch: boolean): Re
     case "app": {
       const name = appCatalog?.apps.find((a) => a.slug === subject.slug)?.name;
       if (name) data.app = { name };
+      break;
+    }
+    case "pluginPage": {
+      const inst = pluginInstallations?.plugins.find((p) => p.id === subject.installationId);
+      const surface = inst?.surfaces?.find((s) => s.key === subject.surfaceKey);
+      const name = surface?.name?.trim() || inst?.name?.trim();
+      if (name) data.pluginPage = { name };
       break;
     }
     case "actor": {

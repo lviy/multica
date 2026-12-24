@@ -632,3 +632,19 @@ test("applies host theme tokens to the document root", async () => {
     assert.equal(harness.document.documentElement.style.getPropertyValue(name), value);
   }
 });
+
+test("avatar upload survives modal close during async pixelation without throwing", async () => {
+  const harness = createHarness({ tasks: [runningTask()], issues: [issueFixture()] });
+  await harness.settle();
+  harness.agentButton("a1").click();
+  harness.element("avatar-file").files = [{ type: "image/png", dataUri: "data:image/png;base64,U09VUkNF" }];
+  harness.element("avatar-file").dispatchEvent({ type: "change" });
+  // Close modal synchronously before FileReader/Image finishes pixelating.
+  harness.element("close-agent").click();
+  await harness.settle();
+
+  const writes = harness.requests("PUT", "/storage/workspace/pixel-avatars-v1");
+  assert.equal(writes.length, 1);
+  const saved = JSON.parse(writes[0].body.value);
+  assert.equal(saved.avatars.a1, "data:image/png;base64,UElYRUw2NA==");
+});

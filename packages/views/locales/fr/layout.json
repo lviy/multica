@@ -25,6 +25,7 @@
     "squad": "Squad",
     "skill": "Skill",
     "app": "App",
+    "plugin": "Extension",
     "machine": "Machine",
     "runtime": "Runtime",
     "attachment": "Pièce jointe",
