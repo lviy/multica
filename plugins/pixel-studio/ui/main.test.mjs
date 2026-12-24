@@ -148,13 +148,55 @@ class FakeCanvas extends FakeElement {
     super("canvas", ownerDocument);
     this.width = 0;
     this.height = 0;
+    this.drawOps = 0;
+    const countOp = () => {
+      this.drawOps += 1;
+    };
     this.context = {
       imageSmoothingEnabled: true,
+      fillStyle: "",
+      strokeStyle: "",
+      lineWidth: 1,
+      lineJoin: "miter",
+      lineCap: "butt",
+      font: "",
+      textAlign: "left",
+      textBaseline: "alphabetic",
+      globalAlpha: 1,
+      save: countOp,
+      restore: countOp,
+      setTransform: countOp,
+      translate: countOp,
+      scale: countOp,
+      clearRect: countOp,
+      fillRect: countOp,
+      strokeRect: countOp,
+      beginPath: countOp,
+      closePath: countOp,
+      moveTo: countOp,
+      lineTo: countOp,
+      arc: countOp,
+      ellipse: countOp,
+      roundRect: countOp,
+      quadraticCurveTo: countOp,
+      fill: countOp,
+      stroke: countOp,
+      clip: countOp,
+      fillText: countOp,
+      strokeText: countOp,
+      measureText: (text) => ({ width: String(text || "").length * 7 }),
+      createLinearGradient: () => ({ addColorStop: () => {} }),
+      createRadialGradient: () => ({ addColorStop: () => {} }),
       drawImage: (...args) => {
+        this.drawOps += 1;
         this.lastDraw = args;
       },
     };
     ownerDocument.canvases.push(this);
+  }
+
+  getBoundingClientRect() {
+    return { left: 0, top: 0, width: 640, height: 404 };
   }
 
   getContext(type) {
@@ -404,7 +446,7 @@ test("manifest declares the workspace surface and entry remains a classic script
   assert.equal(manifest.manifest_version, 1);
   assert.equal(manifest.key, "lviylab.pixel-studio");
   assert.equal(manifest.name, "工作室");
-  assert.equal(manifest.version, "1.0.0");
+  assert.equal(manifest.version, "2.0.0");
   assert.deepEqual(manifest.author, { name: "lviylab" });
   assert.deepEqual(manifest.scopes, ["tasks:read", "issues:read", "agents:read", "storage:workspace"]);
   assert.deepEqual(manifest.contributes.surfaces, [
@@ -463,6 +505,8 @@ test("groups running, queued, and participant Agents by Issue and computes HUD s
   await harness.settle();
 
   assert.ok(harness.room("i1"));
+  assert.equal(harness.room("i1").dataset.renderer, "iso-2.5d");
+  assert.ok(harness.find((element) => element.tagName === "CANVAS" && element.classList.contains("iso-canvas")));
   assert.equal(harness.room("i2"), null);
   assert.equal(harness.agentButton("a1").dataset.status, "running");
   assert.equal(harness.agentButton("a2").dataset.status, "queued");
@@ -647,4 +691,21 @@ test("avatar upload survives modal close during async pixelation without throwin
   assert.equal(writes.length, 1);
   const saved = JSON.parse(writes[0].body.value);
   assert.equal(saved.avatars.a1, "data:image/png;base64,UElYRUw2NA==");
+});
+
+test("renders full 2.5D isometric voxel diorama on active rooms and empty lounge", async () => {
+  const active = createHarness({
+    tasks: [runningTask({ agent_id: "a1" }), runningTask({ id: "t2", agent_id: "a2", status: "queued" })],
+    issues: [issueFixture({ assignee_id: "a3" })],
+  });
+  await active.settle();
+  const roomCanvases = active.document.canvases.filter((c) => c.className.includes("iso-canvas"));
+  assert.equal(roomCanvases.length, 1);
+  assert.ok(roomCanvases[0].drawOps > 200, `expected >200 2.5D drawOps, got ${roomCanvases[0].drawOps}`);
+
+  const empty = createHarness({ tasks: [], issues: [] });
+  await empty.settle();
+  const loungeCanvases = empty.document.canvases.filter((c) => c.className.includes("empty-diorama"));
+  assert.equal(loungeCanvases.length, 1);
+  assert.ok(loungeCanvases[0].drawOps > 120, `expected >120 lounge 2.5D drawOps, got ${loungeCanvases[0].drawOps}`);
 });
