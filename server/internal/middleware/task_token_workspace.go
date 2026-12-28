@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"strings"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/multica-ai/multica/server/internal/util"
@@ -15,7 +16,10 @@ import (
 // request explicitly targets a workspace other than the one bound into the
 // token. It matches the message buildMiddleware already uses for URL-param
 // conflicts so clients see one error for one condition.
-const errTaskTokenWorkspaceMismatch = "task token is bound to a different workspace"
+const (
+	errTaskTokenWorkspaceMismatch = "task token is bound to a different workspace"
+	errPeerTokenWorkspaceMismatch = "peer token is bound to a different workspace"
+)
 
 // checkTaskTokenWorkspaceTarget rejects a task-token request whose explicit
 // workspace selectors disagree with the token's bound workspace (GitHub
@@ -43,6 +47,35 @@ const errTaskTokenWorkspaceMismatch = "task token is bound to a different worksp
 //   - 403 selector resolves to a different workspace than the token's
 //   - 500 slug lookup failed for a reason other than "not found"
 func checkTaskTokenWorkspaceTarget(w http.ResponseWriter, r *http.Request, queries *db.Queries, boundWorkspaceID string) bool {
+	return checkBoundWorkspaceTarget(w, r, queries, boundWorkspaceID, errTaskTokenWorkspaceMismatch, false)
+}
+
+func checkPeerTokenWorkspaceTarget(w http.ResponseWriter, r *http.Request, queries *db.Queries, boundWorkspaceID string) bool {
+	return checkBoundWorkspaceTarget(w, r, queries, boundWorkspaceID, errPeerTokenWorkspaceMismatch, true)
+}
+
+func checkBoundWorkspaceTarget(w http.ResponseWriter, r *http.Request, queries *db.Queries, boundWorkspaceID, mismatchErr string, checkURLWorkspaceSegment bool) bool {
+	if checkURLWorkspaceSegment {
+		const wsPrefix = "/api/workspaces/"
+		if strings.HasPrefix(r.URL.Path, wsPrefix) {
+			rest := strings.TrimPrefix(r.URL.Path, wsPrefix)
+			seg := rest
+			if idx := strings.IndexByte(rest, '/'); idx >= 0 {
+				seg = rest[:idx]
+			}
+			if seg != "" {
+				parsed, err := util.ParseUUID(seg)
+				if err != nil {
+					writeError(w, http.StatusBadRequest, "invalid workspace_id")
+					return true
+				}
+				if util.UUIDToString(parsed) != boundWorkspaceID {
+					writeError(w, http.StatusForbidden, mismatchErr)
+					return true
+				}
+			}
+		}
+	}
 	// r.URL.Query() silently drops pairs it cannot decode (bad percent
 	// escapes, unencoded ';'), so `workspace_slug=ws-b%zz` would look like
 	// "no selector" and fall through to the bound workspace. Parse strictly
@@ -91,7 +124,7 @@ func checkTaskTokenWorkspaceTarget(w http.ResponseWriter, r *http.Request, queri
 				return reject(http.StatusBadRequest, "invalid workspace_id", sel.name, v)
 			}
 			if util.UUIDToString(parsed) != boundWorkspaceID {
-				return reject(http.StatusForbidden, errTaskTokenWorkspaceMismatch, sel.name, v)
+				return reject(http.StatusForbidden, mismatchErr, sel.name, v)
 			}
 		}
 	}
@@ -126,7 +159,7 @@ func checkTaskTokenWorkspaceTarget(w http.ResponseWriter, r *http.Request, queri
 				resolved[slug] = id
 			}
 			if id != boundWorkspaceID {
-				return reject(http.StatusForbidden, errTaskTokenWorkspaceMismatch, sel.name, slug)
+				return reject(http.StatusForbidden, mismatchErr, sel.name, slug)
 			}
 		}
 	}

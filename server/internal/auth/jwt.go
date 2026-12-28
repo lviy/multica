@@ -88,6 +88,19 @@ func GenerateAgentTaskToken() (string, error) {
 	return "mat_" + hex.EncodeToString(b), nil
 }
 
+// PeerTokenPrefix identifies cross-instance P2P access tokens issued by a host
+// workspace when a one-time pairing code is redeemed.
+const PeerTokenPrefix = "mpt_"
+
+// GeneratePeerToken creates a new peer access token: "mpt_" + 40 random hex chars.
+func GeneratePeerToken() (string, error) {
+	b := make([]byte, 20)
+	if _, err := rand.Read(b); err != nil {
+		return "", fmt.Errorf("generate peer token: %w", err)
+	}
+	return PeerTokenPrefix + hex.EncodeToString(b), nil
+}
+
 // HashToken returns the hex-encoded SHA-256 hash of a token string.
 func HashToken(token string) string {
 	h := sha256.Sum256([]byte(token))

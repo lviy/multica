@@ -940,10 +940,10 @@ func (h *Handler) loadAttachmentForDownload(w http.ResponseWriter, r *http.Reque
 		writeError(w, http.StatusNotFound, "attachment not found")
 		return db.Attachment{}, false
 	}
-	// A task token acts only in the workspace it is bound to; Auth stamps
-	// that workspace into X-Workspace-ID. Membership alone is not enough:
-	// the task's user may belong to the attachment's other workspace too.
-	if r.Header.Get("X-Actor-Source") == "task_token" && r.Header.Get("X-Workspace-ID") != workspaceID {
+	// A task token or peer token acts only in the workspace it is bound to;
+	// Auth stamps that workspace into X-Workspace-ID. Membership alone is not
+	// enough: the user may belong to the attachment's other workspace too.
+	if src := r.Header.Get("X-Actor-Source"); (src == "task_token" || src == "peer_token") && r.Header.Get("X-Workspace-ID") != workspaceID {
 		writeError(w, http.StatusNotFound, "attachment not found")
 		return db.Attachment{}, false
 	}

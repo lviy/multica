@@ -1,0 +1,923 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/gorilla/websocket"
+	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/multica-ai/multica/server/internal/analytics"
+	"github.com/multica-ai/multica/server/internal/auth"
+	"github.com/multica-ai/multica/server/internal/events"
+	"github.com/multica-ai/multica/server/internal/handler"
+	"github.com/multica-ai/multica/server/internal/peer"
+	"github.com/multica-ai/multica/server/internal/realtime"
+	"github.com/multica-ai/multica/server/internal/util"
+	"github.com/multica-ai/multica/server/internal/util/secretbox"
+	db "github.com/multica-ai/multica/server/pkg/db/generated"
+	"github.com/multica-ai/multica/server/pkg/dbid"
+)
+
+type stubPeerStorage struct {
+	mu    sync.RWMutex
+	files map[string][]byte
+}
+
+func newStubPeerStorage() *stubPeerStorage {
+	return &stubPeerStorage{files: make(map[string][]byte)}
+}
+
+func (s *stubPeerStorage) Upload(_ context.Context, key string, data []byte, _ string, _ string) (string, error) {
+	s.mu.Lock()
+	s.files[key] = append([]byte(nil), data...)
+	s.mu.Unlock()
+	return s.ObjectURL(key), nil
+}
+
+func (s *stubPeerStorage) Delete(_ context.Context, key string) {
+	s.mu.Lock()
+	delete(s.files, key)
+	s.mu.Unlock()
+}
+
+func (s *stubPeerStorage) DeleteObject(_ context.Context, key string) error {
+	s.Delete(context.Background(), key)
+	return nil
+}
+
+func (s *stubPeerStorage) DeleteKeys(_ context.Context, keys []string) {
+	s.mu.Lock()
+	for _, k := range keys {
+		delete(s.files, k)
+	}
+	s.mu.Unlock()
+}
+
+func (s *stubPeerStorage) KeyFromURL(raw string) string {
+	const prefix = "https://stub.local/"
+	if strings.HasPrefix(raw, prefix) {
+		return strings.TrimPrefix(raw, prefix)
+	}
+	return ""
+}
+
+func (s *stubPeerStorage) ObjectURL(key string) string {
+	return "https://stub.local/" + key
+}
+
+func (s *stubPeerStorage) CdnDomain() string { return "" }
+
+func (s *stubPeerStorage) GetReader(_ context.Context, key string) (io.ReadCloser, error) {
+	s.mu.RLock()
+	b, ok := s.files[key]
+	s.mu.RUnlock()
+	if !ok {
+		return nil, io.EOF
+	}
+	return io.NopCloser(bytes.NewReader(b)), nil
+}
+
+func newTestPeerServer(t *testing.T) (*httptest.Server, *handler.Handler, *realtime.Hub, *events.Bus, *stubPeerStorage) {
+	t.Helper()
+	key := make([]byte, 32)
+	_, _ = rand.Read(key)
+	t.Setenv("MULTICA_PEER_SECRET_KEY", base64.StdEncoding.EncodeToString(key))
+	t.Setenv("MULTICA_PUBLIC_URL", "")
+	t.Setenv("MULTICA_APP_URL", "")
+	t.Setenv("ATTACHMENT_DOWNLOAD_MODE", "proxy")
+
+	hub := realtime.NewHub()
+	go hub.Run()
+	bus := events.New()
+	registerListeners(bus, hub)
+
+	router, h := NewRouterWithOptions(testPool, hub, bus, analytics.NoopClient{}, nil, RouterOptions{})
+	box, err := secretbox.New(key)
+	if err != nil {
+		t.Fatalf("secretbox.New: %v", err)
+	}
+	h.PeerSecretBox = box
+	st := newStubPeerStorage()
+	h.Storage = st
+
+	srv := httptest.NewServer(router)
+	t.Cleanup(srv.Close)
+	return srv, h, hub, bus, st
+}
+
+func peerTestRequest(t *testing.T, method, url, bearer string, headers map[string]string, body any) *http.Response {
+	t.Helper()
+	var rdr io.Reader
+	if body != nil {
+		b, err := json.Marshal(body)
+		if err != nil {
+			t.Fatalf("marshal body: %v", err)
+		}
+		rdr = bytes.NewReader(b)
+	}
+	req, err := http.NewRequest(method, url, rdr)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if bearer != "" {
+		req.Header.Set("Authorization", "Bearer "+bearer)
+	}
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("HTTP %s %s failed: %v", method, url, err)
+	}
+	return resp
+}
+
+func TestPeerDualInstanceEndToEnd(t *testing.T) {
+	ctx := context.Background()
+	queries := db.New(testPool)
+
+	// Start two independent Multica HTTP+WS instances on distinct ports.
+	hostSrv, _, _, _, hostStorage := newTestPeerServer(t)
+	guestSrv, _, _, _, _ := newTestPeerServer(t)
+
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano()%1_000_000)
+
+	// Host owner + shared workspace + private workspace (must remain unreachable via mpt_).
+	hostOwner, err := queries.CreateUser(ctx, db.CreateUserParams{
+		Name:  "Host Owner",
+		Email: "host-owner-" + suffix + "@peer.test",
+	})
+	if err != nil {
+		t.Fatalf("CreateUser hostOwner: %v", err)
+	}
+	guestUser, err := queries.CreateUser(ctx, db.CreateUserParams{
+		Name:  "Guest Colleague",
+		Email: "guest-colleague-" + suffix + "@peer.test",
+	})
+	if err != nil {
+		t.Fatalf("CreateUser guestUser: %v", err)
+	}
+	otherGuest, err := queries.CreateUser(ctx, db.CreateUserParams{
+		Name:  "Other Guest",
+		Email: "other-guest-" + suffix + "@peer.test",
+	})
+	if err != nil {
+		t.Fatalf("CreateUser otherGuest: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = testPool.Exec(context.Background(), `DELETE FROM "user" WHERE id IN ($1, $2, $3)`, hostOwner.ID, guestUser.ID, otherGuest.ID)
+	})
+
+	sharedWS, err := queries.CreateWorkspace(ctx, db.CreateWorkspaceParams{
+		Name:        "Host Shared Lab",
+		Slug:        "host-lab-" + suffix,
+		Description: pgtype.Text{String: "Host lab description", Valid: true},
+		Context:     pgtype.Text{String: "Host lab agent instructions", Valid: true},
+		IssuePrefix: "HLAB",
+	})
+	if err != nil {
+		t.Fatalf("CreateWorkspace sharedWS: %v", err)
+	}
+	privateWS, err := queries.CreateWorkspace(ctx, db.CreateWorkspaceParams{
+		Name:        "Host Private Lab",
+		Slug:        "host-priv-" + suffix,
+		IssuePrefix: "PRIV",
+	})
+	if err != nil {
+		t.Fatalf("CreateWorkspace privateWS: %v", err)
+	}
+	guestLocalWS, err := queries.CreateWorkspace(ctx, db.CreateWorkspaceParams{
+		Name:        "Guest Local Lab",
+		Slug:        "guest-lab-" + suffix,
+		IssuePrefix: "GLAB",
+	})
+	if err != nil {
+		t.Fatalf("CreateWorkspace guestLocalWS: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = testPool.Exec(context.Background(), `DELETE FROM workspace WHERE id IN ($1, $2, $3)`, sharedWS.ID, privateWS.ID, guestLocalWS.ID)
+	})
+
+	_, _ = queries.CreateMember(ctx, db.CreateMemberParams{WorkspaceID: sharedWS.ID, UserID: hostOwner.ID, Role: "owner"})
+	_, _ = queries.CreateMember(ctx, db.CreateMemberParams{WorkspaceID: privateWS.ID, UserID: hostOwner.ID, Role: "owner"})
+	// Also make guestUser a member of privateWS on Host to prove mpt_ bound to sharedWS cannot cross into privateWS!
+	_, _ = queries.CreateMember(ctx, db.CreateMemberParams{WorkspaceID: privateWS.ID, UserID: guestUser.ID, Role: "member"})
+	_, _ = queries.CreateMember(ctx, db.CreateMemberParams{WorkspaceID: guestLocalWS.ID, UserID: guestUser.ID, Role: "owner"})
+
+	hostOwnerJWT, _ := generateTestJWT(util.UUIDToString(hostOwner.ID), hostOwner.Email, hostOwner.Name)
+	guestJWT, _ := generateTestJWT(util.UUIDToString(guestUser.ID), guestUser.Email, guestUser.Name)
+	otherGuestJWT, _ := generateTestJWT(util.UUIDToString(otherGuest.ID), otherGuest.Email, otherGuest.Name)
+
+	// Seed an attachment on Host sharedWS and another attachment on privateWS.
+	sharedKey := "workspaces/" + util.UUIDToString(sharedWS.ID) + "/att-shared.png"
+	privKey := "workspaces/" + util.UUIDToString(privateWS.ID) + "/att-priv.png"
+	sharedPNG := []byte("\x89PNG\r\n\x1a\nSHARED-IMAGE-BYTES")
+	privPNG := []byte("\x89PNG\r\n\x1a\nPRIVATE-IMAGE-BYTES")
+	_, _ = hostStorage.Upload(ctx, sharedKey, sharedPNG, "image/png", "diagram.png")
+	_, _ = hostStorage.Upload(ctx, privKey, privPNG, "image/png", "secret.png")
+
+	sharedAtt, err := queries.CreateAttachment(ctx, db.CreateAttachmentParams{
+		ID:           dbid.NewV7(),
+		WorkspaceID:  sharedWS.ID,
+		UploaderType: "member",
+		UploaderID:   hostOwner.ID,
+		Filename:     "diagram.png",
+		Url:          "https://stub.local/" + sharedKey,
+		ContentType:  "image/png",
+		SizeBytes:    int64(len(sharedPNG)),
+	})
+	if err != nil {
+		t.Fatalf("CreateAttachment sharedAtt: %v", err)
+	}
+	privAtt, err := queries.CreateAttachment(ctx, db.CreateAttachmentParams{
+		ID:           dbid.NewV7(),
+		WorkspaceID:  privateWS.ID,
+		UploaderType: "member",
+		UploaderID:   hostOwner.ID,
+		Filename:     "secret.png",
+		Url:          "https://stub.local/" + privKey,
+		ContentType:  "image/png",
+		SizeBytes:    int64(len(privPNG)),
+	})
+	if err != nil {
+		t.Fatalf("CreateAttachment privAtt: %v", err)
+	}
+
+	// Create an issue on Host sharedWS containing a relative attachment markdown link.
+	attDownloadPath := "/api/attachments/" + util.UUIDToString(sharedAtt.ID) + "/download"
+	resp := peerTestRequest(t, http.MethodPost, hostSrv.URL+"/api/issues", hostOwnerJWT,
+		map[string]string{"X-Workspace-Slug": sharedWS.Slug},
+		map[string]any{
+			"title":       "Host Shared Issue",
+			"description": "See diagram ![diag](" + attDownloadPath + ")",
+			"status":      "todo",
+		})
+	if resp.StatusCode != http.StatusCreated {
+		b, _ := io.ReadAll(resp.Body)
+		t.Fatalf("create host issue = %d: %s", resp.StatusCode, b)
+	}
+	var hostIssue struct {
+		ID string `json:"id"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&hostIssue)
+	resp.Body.Close()
+
+	// --- 1. Host creates invite, list omits plaintext code, revoke works, expired/replay/email checks ---
+	t.Run("InviteLifecycleAndAtomicAntiReplay", func(t *testing.T) {
+		// Create and revoke an invite.
+		r1 := peerTestRequest(t, http.MethodPost, hostSrv.URL+"/api/workspaces/"+util.UUIDToString(sharedWS.ID)+"/peer/invites", hostOwnerJWT, nil, map[string]any{
+			"invitee_email": guestUser.Email,
+			"role":          "member",
+			"access_mode":   "read_only",
+		})
+		if r1.StatusCode != http.StatusCreated {
+			b, _ := io.ReadAll(r1.Body)
+			t.Fatalf("create invite = %d: %s", r1.StatusCode, b)
+		}
+		var inv1 handler.PeerInviteResponse
+		_ = json.NewDecoder(r1.Body).Decode(&inv1)
+		r1.Body.Close()
+		if !strings.HasPrefix(inv1.PairingCode, peer.PairingCodePrefix) {
+			t.Fatalf("expected pairing_code prefix, got %q", inv1.PairingCode)
+		}
+
+		// List invites must NOT include plaintext pairing_code.
+		rList := peerTestRequest(t, http.MethodGet, hostSrv.URL+"/api/workspaces/"+util.UUIDToString(sharedWS.ID)+"/peer/invites", hostOwnerJWT, nil, nil)
+		if rList.StatusCode != http.StatusOK {
+			t.Fatalf("list invites = %d", rList.StatusCode)
+		}
+		var listed []handler.PeerInviteResponse
+		_ = json.NewDecoder(rList.Body).Decode(&listed)
+		rList.Body.Close()
+		for _, item := range listed {
+			if item.PairingCode != "" {
+				t.Fatalf("list invites leaked plaintext pairing_code: %q", item.PairingCode)
+			}
+		}
+
+		// Revoke invite -> 204, then redeem -> 410.
+		rDel := peerTestRequest(t, http.MethodDelete, hostSrv.URL+"/api/workspaces/"+util.UUIDToString(sharedWS.ID)+"/peer/invites/"+inv1.ID, hostOwnerJWT, nil, nil)
+		if rDel.StatusCode != http.StatusNoContent {
+			t.Fatalf("revoke invite = %d", rDel.StatusCode)
+		}
+		rDel.Body.Close()
+		payload1, _ := peer.DecodePairingCode(inv1.PairingCode)
+		rRedeemRevoked := peerTestRequest(t, http.MethodPost, hostSrv.URL+"/api/peer/pair/redeem", "", nil, map[string]any{
+			"code":               payload1.Code,
+			"peer_instance_name": "guest",
+		})
+		if rRedeemRevoked.StatusCode != http.StatusGone {
+			t.Fatalf("redeem revoked invite = %d, want 410", rRedeemRevoked.StatusCode)
+		}
+		rRedeemRevoked.Body.Close()
+
+		// Create an already-expired invite in DB -> redeem returns 410.
+		expCode, _ := peer.GenerateOneTimeCode()
+		_, err := queries.CreatePeerInvite(ctx, db.CreatePeerInviteParams{
+			WorkspaceID:  sharedWS.ID,
+			CreatedBy:    hostOwner.ID,
+			InviteeEmail: guestUser.Email,
+			Role:         "member",
+			AccessMode:   "read_only",
+			CodeHash:     auth.HashToken(expCode),
+			ExpiresAt:    pgtype.Timestamptz{Time: time.Now().Add(-1 * time.Hour), Valid: true},
+		})
+		if err != nil {
+			t.Fatalf("seed expired invite: %v", err)
+		}
+		rRedeemExp := peerTestRequest(t, http.MethodPost, hostSrv.URL+"/api/peer/pair/redeem", "", nil, map[string]any{
+			"code":               expCode,
+			"peer_instance_name": "guest",
+		})
+		if rRedeemExp.StatusCode != http.StatusGone {
+			t.Fatalf("redeem expired invite = %d, want 410", rRedeemExp.StatusCode)
+		}
+		rRedeemExp.Body.Close()
+
+		// Create a fresh invite to test email mismatch + concurrent atomic replay.
+		r2 := peerTestRequest(t, http.MethodPost, hostSrv.URL+"/api/workspaces/"+util.UUIDToString(sharedWS.ID)+"/peer/invites", hostOwnerJWT, nil, map[string]any{
+			"invitee_email": guestUser.Email,
+			"role":          "member",
+			"access_mode":   "read_only",
+		})
+		var inv2 handler.PeerInviteResponse
+		_ = json.NewDecoder(r2.Body).Decode(&inv2)
+		r2.Body.Close()
+		payload2, _ := peer.DecodePairingCode(inv2.PairingCode)
+
+		// Wrong email -> 403 and invite remains unredeemed.
+		rWrongEmail := peerTestRequest(t, http.MethodPost, hostSrv.URL+"/api/peer/pair/redeem", "", nil, map[string]any{
+			"code":               payload2.Code,
+			"peer_instance_name": "guest",
+			"requester_email":    "wrong@peer.test",
+		})
+		if rWrongEmail.StatusCode != http.StatusForbidden {
+			t.Fatalf("wrong email redeem = %d, want 403", rWrongEmail.StatusCode)
+		}
+		rWrongEmail.Body.Close()
+
+		// 5 concurrent redeem attempts -> exactly 1 succeeds (200), 4 fail (409).
+		var successes atomic.Int32
+		var conflicts atomic.Int32
+		var wg sync.WaitGroup
+		for i := 0; i < 5; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				rr := peerTestRequest(t, http.MethodPost, hostSrv.URL+"/api/peer/pair/redeem", "", nil, map[string]any{
+					"code":               payload2.Code,
+					"peer_instance_name": "concurrent-guest",
+					"requester_email":    guestUser.Email,
+				})
+				defer rr.Body.Close()
+				switch rr.StatusCode {
+				case http.StatusOK:
+					successes.Add(1)
+				case http.StatusConflict:
+					conflicts.Add(1)
+				}
+			}()
+		}
+		wg.Wait()
+		if successes.Load() != 1 || conflicts.Load() != 4 {
+			t.Fatalf("atomic redeem: successes=%d conflicts=%d, want 1 and 4", successes.Load(), conflicts.Load())
+		}
+	})
+
+	// --- 2. Test mpt_ read_only, cross-workspace isolation, and RequireHumanActor on Host A ---
+	t.Run("PeerTokenSecurityBoundaries", func(t *testing.T) {
+		rInv := peerTestRequest(t, http.MethodPost, hostSrv.URL+"/api/workspaces/"+util.UUIDToString(sharedWS.ID)+"/peer/invites", hostOwnerJWT, nil, map[string]any{
+			"invitee_email": guestUser.Email,
+			"role":          "member",
+			"access_mode":   "read_only",
+		})
+		var inv handler.PeerInviteResponse
+		_ = json.NewDecoder(rInv.Body).Decode(&inv)
+		rInv.Body.Close()
+		p, _ := peer.DecodePairingCode(inv.PairingCode)
+
+		rRedeem := peerTestRequest(t, http.MethodPost, hostSrv.URL+"/api/peer/pair/redeem", "", nil, map[string]any{
+			"code":               p.Code,
+			"peer_instance_name": "ro-peer",
+			"requester_email":    guestUser.Email,
+		})
+		if rRedeem.StatusCode != http.StatusOK {
+			b, _ := io.ReadAll(rRedeem.Body)
+			t.Fatalf("redeem = %d: %s", rRedeem.StatusCode, b)
+		}
+		var redeemed struct {
+			PeerToken string `json:"peer_token"`
+			GrantID   string `json:"grant_id"`
+		}
+		_ = json.NewDecoder(rRedeem.Body).Decode(&redeemed)
+		rRedeem.Body.Close()
+
+		// GET on bound workspace succeeds.
+		rGet := peerTestRequest(t, http.MethodGet, hostSrv.URL+"/api/issues", redeemed.PeerToken, map[string]string{"X-Workspace-Slug": sharedWS.Slug}, nil)
+		if rGet.StatusCode != http.StatusOK {
+			t.Fatalf("read_only GET issues = %d, want 200", rGet.StatusCode)
+		}
+		rGet.Body.Close()
+
+		// POST on read_only mpt_ -> 403.
+		rPost := peerTestRequest(t, http.MethodPost, hostSrv.URL+"/api/issues", redeemed.PeerToken, map[string]string{"X-Workspace-Slug": sharedWS.Slug}, map[string]any{
+			"title": "Should be rejected",
+		})
+		if rPost.StatusCode != http.StatusForbidden {
+			t.Fatalf("read_only POST issue = %d, want 403", rPost.StatusCode)
+		}
+		rPost.Body.Close()
+
+		// Cross-workspace selector (privateWS where guestUser IS a member!) -> 403.
+		rCrossSlug := peerTestRequest(t, http.MethodGet, hostSrv.URL+"/api/issues", redeemed.PeerToken, map[string]string{"X-Workspace-Slug": privateWS.Slug}, nil)
+		if rCrossSlug.StatusCode != http.StatusForbidden {
+			t.Fatalf("cross-workspace slug = %d, want 403", rCrossSlug.StatusCode)
+		}
+		rCrossSlug.Body.Close()
+
+		rCrossPath := peerTestRequest(t, http.MethodGet, hostSrv.URL+"/api/workspaces/"+util.UUIDToString(privateWS.ID), redeemed.PeerToken, nil, nil)
+		if rCrossPath.StatusCode != http.StatusForbidden {
+			t.Fatalf("cross-workspace path = %d, want 403", rCrossPath.StatusCode)
+		}
+		rCrossPath.Body.Close()
+
+		// Cross-workspace attachment download -> 404 (not leaked!).
+		rCrossAtt := peerTestRequest(t, http.MethodGet, hostSrv.URL+"/api/attachments/"+util.UUIDToString(privAtt.ID)+"/download", redeemed.PeerToken, nil, nil)
+		if rCrossAtt.StatusCode != http.StatusNotFound {
+			t.Fatalf("cross-workspace attachment = %d, want 404", rCrossAtt.StatusCode)
+		}
+		rCrossAtt.Body.Close()
+
+		// RequireHumanActor endpoints -> 403.
+		for _, ep := range []struct{ method, path string }{
+			{http.MethodGet, "/api/tokens"},
+			{http.MethodPost, "/api/cli-token"},
+			{http.MethodGet, "/api/workspaces/" + util.UUIDToString(sharedWS.ID) + "/peer/invites"},
+		} {
+			rHuman := peerTestRequest(t, ep.method, hostSrv.URL+ep.path, redeemed.PeerToken, nil, nil)
+			if rHuman.StatusCode != http.StatusForbidden {
+				t.Errorf("%s %s with mpt_ = %d, want 403", ep.method, ep.path, rHuman.StatusCode)
+			}
+			rHuman.Body.Close()
+		}
+
+		// Revoke grant -> immediate 401.
+		rRev := peerTestRequest(t, http.MethodDelete, hostSrv.URL+"/api/workspaces/"+util.UUIDToString(sharedWS.ID)+"/peer/grants/"+redeemed.GrantID, hostOwnerJWT, nil, nil)
+		if rRev.StatusCode != http.StatusNoContent {
+			t.Fatalf("revoke grant = %d", rRev.StatusCode)
+		}
+		rRev.Body.Close()
+
+		rAfterRev := peerTestRequest(t, http.MethodGet, hostSrv.URL+"/api/issues", redeemed.PeerToken, map[string]string{"X-Workspace-Slug": sharedWS.Slug}, nil)
+		if rAfterRev.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("after revoke GET issues = %d, want 401", rAfterRev.StatusCode)
+		}
+		rAfterRev.Body.Close()
+	})
+
+	// --- 3. Full Dual-Instance Connect -> PeerProxy HTTP + Asset + Anti-loop + WS + Agent Context + Revoke ---
+	// Host creates read_write invite.
+	rInv := peerTestRequest(t, http.MethodPost, hostSrv.URL+"/api/workspaces/"+util.UUIDToString(sharedWS.ID)+"/peer/invites", hostOwnerJWT, nil, map[string]any{
+		"invitee_email": guestUser.Email,
+		"role":          "member",
+		"access_mode":   "read_write",
+	})
+	if rInv.StatusCode != http.StatusCreated {
+		b, _ := io.ReadAll(rInv.Body)
+		t.Fatalf("create rw invite = %d: %s", rInv.StatusCode, b)
+	}
+	var rwInv handler.PeerInviteResponse
+	_ = json.NewDecoder(rInv.Body).Decode(&rwInv)
+	rInv.Body.Close()
+
+	// Self-connect must fail with 400.
+	rSelf := peerTestRequest(t, http.MethodPost, hostSrv.URL+"/api/peer/mounts/connect", hostOwnerJWT, nil, map[string]any{
+		"pairing_code": rwInv.PairingCode,
+	})
+	if rSelf.StatusCode != http.StatusBadRequest {
+		t.Fatalf("self-connect = %d, want 400", rSelf.StatusCode)
+	}
+	rSelf.Body.Close()
+
+	// Guest B connects using pairing code; local slug auto-avoids collision -> "<slug>-peer".
+	rConn := peerTestRequest(t, http.MethodPost, guestSrv.URL+"/api/peer/mounts/connect", guestJWT, nil, map[string]any{
+		"pairing_code": rwInv.PairingCode,
+	})
+	if rConn.StatusCode != http.StatusCreated {
+		b, _ := io.ReadAll(rConn.Body)
+		t.Fatalf("connect mount = %d: %s", rConn.StatusCode, b)
+	}
+	var mount handler.PeerMountResponse
+	_ = json.NewDecoder(rConn.Body).Decode(&mount)
+	rConn.Body.Close()
+	if mount.LocalSlug != sharedWS.Slug+"-peer" {
+		t.Fatalf("expected collision-avoided slug %q, got %q", sharedWS.Slug+"-peer", mount.LocalSlug)
+	}
+	if mount.AllowAgentRead {
+		t.Fatal("allow_agent_read must default to false")
+	}
+
+	// Verify encrypted_token stored in DB is not plaintext mpt_.
+	var rawEnc []byte
+	if err := testPool.QueryRow(ctx, `SELECT encrypted_token FROM peer_workspace_mounts WHERE id = $1`, util.MustParseUUID(mount.ID)).Scan(&rawEnc); err != nil {
+		t.Fatalf("query encrypted_token: %v", err)
+	}
+	if bytes.Contains(rawEnc, []byte("mpt_")) {
+		t.Fatal("encrypted_token must not contain plaintext mpt_ prefix")
+	}
+
+	// GET /api/workspaces on Guest B merges local + peer workspace with peer metadata.
+	rWS := peerTestRequest(t, http.MethodGet, guestSrv.URL+"/api/workspaces", guestJWT, map[string]string{"X-Workspace-Slug": mount.LocalSlug}, nil)
+	if rWS.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(rWS.Body)
+		t.Fatalf("list workspaces = %d: %s", rWS.StatusCode, b)
+	}
+	var wsList []handler.WorkspaceResponse
+	_ = json.NewDecoder(rWS.Body).Decode(&wsList)
+	rWS.Body.Close()
+	var foundPeer bool
+	for _, w := range wsList {
+		if w.IsPeer && w.PeerMountID == mount.ID && w.Slug == mount.LocalSlug && w.PeerOrigin == hostSrv.URL {
+			foundPeer = true
+		}
+	}
+	if !foundPeer {
+		t.Fatalf("peer workspace not merged into GET /api/workspaces: %+v", wsList)
+	}
+
+	// PeerProxy HTTP: GET issue via Guest B returns rewritten attachment URL!
+	rProxiedIssue := peerTestRequest(t, http.MethodGet, guestSrv.URL+"/api/issues/"+hostIssue.ID, guestJWT, map[string]string{"X-Workspace-Slug": mount.LocalSlug}, nil)
+	if rProxiedIssue.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(rProxiedIssue.Body)
+		t.Fatalf("proxied GET issue = %d: %s", rProxiedIssue.StatusCode, b)
+	}
+	var proxiedIssue struct {
+		ID          string `json:"id"`
+		Title       string `json:"title"`
+		Description string `json:"description"`
+	}
+	_ = json.NewDecoder(rProxiedIssue.Body).Decode(&proxiedIssue)
+	rProxiedIssue.Body.Close()
+	wantRewritten := "/api/peer/mounts/" + mount.ID + "/assets" + attDownloadPath
+	if !strings.Contains(proxiedIssue.Description, wantRewritten) {
+		t.Fatalf("expected rewritten asset URL %q in description %q", wantRewritten, proxiedIssue.Description)
+	}
+
+	// Asset proxy: owner fetches bytes -> 200; other user -> 404; traversal -> 403.
+	rAsset := peerTestRequest(t, http.MethodGet, guestSrv.URL+wantRewritten, guestJWT, nil, nil)
+	assetBytes, _ := io.ReadAll(rAsset.Body)
+	rAsset.Body.Close()
+	if rAsset.StatusCode != http.StatusOK || !bytes.Equal(assetBytes, sharedPNG) {
+		t.Fatalf("asset proxy = %d len=%d, want 200 and exact PNG bytes", rAsset.StatusCode, len(assetBytes))
+	}
+	rAssetOther := peerTestRequest(t, http.MethodGet, guestSrv.URL+wantRewritten, otherGuestJWT, nil, nil)
+	if rAssetOther.StatusCode != http.StatusNotFound {
+		t.Fatalf("asset proxy by non-owner = %d, want 404", rAssetOther.StatusCode)
+	}
+	rAssetOther.Body.Close()
+	rAssetBadPath := peerTestRequest(t, http.MethodGet, guestSrv.URL+"/api/peer/mounts/"+mount.ID+"/assets/api/issues", guestJWT, nil, nil)
+	if rAssetBadPath.StatusCode != http.StatusForbidden {
+		t.Fatalf("asset proxy disallowed path = %d, want 403", rAssetBadPath.StatusCode)
+	}
+	rAssetBadPath.Body.Close()
+
+	// Anti-loop header rejected by Guest B PeerProxy -> 400.
+	rLoop := peerTestRequest(t, http.MethodGet, guestSrv.URL+"/api/issues", guestJWT, map[string]string{
+		"X-Workspace-Slug":   mount.LocalSlug,
+		peer.PeerHopHeader:   "1",
+	}, nil)
+	if rLoop.StatusCode != http.StatusBadRequest {
+		t.Fatalf("anti-loop request = %d, want 400", rLoop.StatusCode)
+	}
+	rLoop.Body.Close()
+
+	// WebSocket bidirectional tunnel: connect to Guest B /ws?workspace_slug=<local_slug>,
+	// authenticate via first-frame JWT, then broadcast on Host A hub and verify arrival!
+	t.Run("WebSocketPeerTunnel", func(t *testing.T) {
+		wsURL := "ws" + strings.TrimPrefix(guestSrv.URL, "http") + "/ws?workspace_slug=" + mount.LocalSlug
+		conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+		if err != nil {
+			t.Fatalf("dial guest WS: %v", err)
+		}
+		defer conn.Close()
+
+		authMsg, _ := json.Marshal(map[string]any{
+			"type":    "auth",
+			"payload": map[string]string{"token": guestJWT},
+		})
+		if err := conn.WriteMessage(websocket.TextMessage, authMsg); err != nil {
+			t.Fatalf("write auth frame: %v", err)
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		_, ackRaw, err := conn.ReadMessage()
+		if err != nil || !strings.Contains(string(ackRaw), `"auth_ack"`) {
+			t.Fatalf("expected auth_ack, got %q err=%v", ackRaw, err)
+		}
+
+		// Create a real comment on Host A referencing the attachment -> triggers
+		// Host A's realtime hub broadcast -> forwarded through Guest B's WS tunnel
+		// with rewritten asset URL!
+		rComment := peerTestRequest(t, http.MethodPost, hostSrv.URL+"/api/issues/"+hostIssue.ID+"/comments", hostOwnerJWT,
+			map[string]string{"X-Workspace-Slug": sharedWS.Slug},
+			map[string]any{"content": "Realtime ping ![img](" + attDownloadPath + ")"})
+		if rComment.StatusCode != http.StatusCreated {
+			b, _ := io.ReadAll(rComment.Body)
+			t.Fatalf("create host comment = %d: %s", rComment.StatusCode, b)
+		}
+		rComment.Body.Close()
+
+		var gotEvent string
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			_ = conn.SetReadDeadline(deadline)
+			_, eventRaw, err := conn.ReadMessage()
+			if err != nil {
+				t.Fatalf("read proxied WS event: %v", err)
+			}
+			s := string(eventRaw)
+			if strings.Contains(s, `"comment:created"`) {
+				gotEvent = s
+				break
+			}
+		}
+		if gotEvent == "" || !strings.Contains(gotEvent, wantRewritten) {
+			t.Fatalf("expected proxied comment:created event with rewritten asset URL %q, got: %s", wantRewritten, gotEvent)
+		}
+	})
+
+	// Agent Read-Only Context Gateway (/api/peer/context/*) with real mat_ task token.
+	t.Run("AgentReadOnlyContextGateway", func(t *testing.T) {
+		// Seed a local agent + task + mat_ token on guestLocalWS owned by guestUser.
+		var rtID, agID, localIssueID, taskID string
+		if err := testPool.QueryRow(ctx, `
+			INSERT INTO agent_runtime (workspace_id, name, runtime_mode, provider, status, device_info, metadata, owner_id)
+			VALUES ($1, 'guest-rt', 'local', 'codex', 'online', 'test', '{}', $2)
+			RETURNING id::text
+		`, guestLocalWS.ID, guestUser.ID).Scan(&rtID); err != nil {
+			t.Fatalf("insert agent_runtime: %v", err)
+		}
+		if err := testPool.QueryRow(ctx, `
+			INSERT INTO agent (workspace_id, name, runtime_mode, runtime_id, owner_id)
+			VALUES ($1, 'guest-agent', 'local', $2, $3)
+			RETURNING id::text
+		`, guestLocalWS.ID, rtID, guestUser.ID).Scan(&agID); err != nil {
+			t.Fatalf("insert agent: %v", err)
+		}
+		if err := testPool.QueryRow(ctx, `
+			INSERT INTO issue (workspace_id, title, status, priority, creator_type, creator_id, number)
+			VALUES ($1, 'Local Task Issue', 'todo', 'medium', 'member', $2, 1)
+			RETURNING id::text
+		`, guestLocalWS.ID, guestUser.ID).Scan(&localIssueID); err != nil {
+			t.Fatalf("insert local issue: %v", err)
+		}
+		if err := testPool.QueryRow(ctx, `
+			INSERT INTO agent_task_queue (agent_id, runtime_id, issue_id, status, priority)
+			VALUES ($1, $2, $3, 'running', 0)
+			RETURNING id::text
+		`, agID, rtID, localIssueID).Scan(&taskID); err != nil {
+			t.Fatalf("insert agent_task_queue: %v", err)
+		}
+		matToken, err := auth.GenerateAgentTaskToken()
+		if err != nil {
+			t.Fatalf("GenerateAgentTaskToken: %v", err)
+		}
+		if _, err := testPool.Exec(ctx, `
+			INSERT INTO task_token (token_hash, task_id, agent_id, workspace_id, user_id, expires_at)
+			VALUES ($1, $2, $3, $4, $5, now() + interval '1 hour')
+		`, auth.HashToken(matToken), taskID, agID, guestLocalWS.ID, guestUser.ID); err != nil {
+			t.Fatalf("insert task_token: %v", err)
+		}
+		t.Cleanup(func() {
+			_, _ = testPool.Exec(context.Background(), `DELETE FROM task_token WHERE token_hash = $1`, auth.HashToken(matToken))
+		})
+
+		// allow_agent_read is false -> context list empty, read denied 403.
+		rListOff := peerTestRequest(t, http.MethodGet, guestSrv.URL+"/api/peer/context/workspaces", matToken, nil, nil)
+		var ctxWSOff []handler.PeerContextWorkspaceResponse
+		_ = json.NewDecoder(rListOff.Body).Decode(&ctxWSOff)
+		rListOff.Body.Close()
+		if rListOff.StatusCode != http.StatusOK || len(ctxWSOff) != 0 {
+			t.Fatalf("expected empty peer context list when allow_agent_read=false, got %d %+v", rListOff.StatusCode, ctxWSOff)
+		}
+
+		rReadOff := peerTestRequest(t, http.MethodGet, guestSrv.URL+"/api/peer/context/"+mount.LocalSlug+"/issues", matToken, nil, nil)
+		if rReadOff.StatusCode != http.StatusForbidden {
+			t.Fatalf("expected 403 when allow_agent_read=false, got %d", rReadOff.StatusCode)
+		}
+		rReadOff.Body.Close()
+
+		// Enable allow_agent_read via PATCH /api/peer/mounts/{mountId}.
+		rPatch := peerTestRequest(t, http.MethodPatch, guestSrv.URL+"/api/peer/mounts/"+mount.ID, guestJWT, nil, map[string]any{
+			"allow_agent_read": true,
+		})
+		if rPatch.StatusCode != http.StatusOK {
+			b, _ := io.ReadAll(rPatch.Body)
+			t.Fatalf("PATCH mount = %d: %s", rPatch.StatusCode, b)
+		}
+		rPatch.Body.Close()
+
+		// Now mat_ can read peer context workspaces, workspace detail, issues, issue detail, comments.
+		rListOn := peerTestRequest(t, http.MethodGet, guestSrv.URL+"/api/peer/context/workspaces", matToken, nil, nil)
+		var ctxWSOn []handler.PeerContextWorkspaceResponse
+		_ = json.NewDecoder(rListOn.Body).Decode(&ctxWSOn)
+		rListOn.Body.Close()
+		if rListOn.StatusCode != http.StatusOK || len(ctxWSOn) != 1 || ctxWSOn[0].Slug != mount.LocalSlug {
+			t.Fatalf("expected 1 peer context workspace, got %d %+v", rListOn.StatusCode, ctxWSOn)
+		}
+
+		// Even if CLI attaches X-Workspace-Slug of local workspace, /api/peer/context/* succeeds.
+		rCtxWS := peerTestRequest(t, http.MethodGet, guestSrv.URL+"/api/peer/context/"+mount.LocalSlug+"/workspace", matToken,
+			map[string]string{"X-Workspace-Slug": guestLocalWS.Slug}, nil)
+		if rCtxWS.StatusCode != http.StatusOK {
+			b, _ := io.ReadAll(rCtxWS.Body)
+			t.Fatalf("GET peer context workspace = %d: %s", rCtxWS.StatusCode, b)
+		}
+		var ctxWSObj map[string]any
+		_ = json.NewDecoder(rCtxWS.Body).Decode(&ctxWSObj)
+		rCtxWS.Body.Close()
+		if ctxWSObj["context"] != "Host lab agent instructions" {
+			t.Fatalf("expected host workspace context, got %v", ctxWSObj["context"])
+		}
+
+		rCtxIssue := peerTestRequest(t, http.MethodGet, guestSrv.URL+"/api/peer/context/"+mount.LocalSlug+"/issues/"+hostIssue.ID, matToken, nil, nil)
+		if rCtxIssue.StatusCode != http.StatusOK {
+			b, _ := io.ReadAll(rCtxIssue.Body)
+			t.Fatalf("GET peer context issue = %d: %s", rCtxIssue.StatusCode, b)
+		}
+		rCtxIssue.Body.Close()
+
+		// Strict read-only: POST on /api/peer/context/* -> 405 Method Not Allowed.
+		rCtxWrite := peerTestRequest(t, http.MethodPost, guestSrv.URL+"/api/peer/context/"+mount.LocalSlug+"/issues", matToken, nil, map[string]any{"title": "nope"})
+		if rCtxWrite.StatusCode != http.StatusMethodNotAllowed {
+			t.Fatalf("POST on peer context = %d, want 405", rCtxWrite.StatusCode)
+		}
+		rCtxWrite.Body.Close()
+
+		// mat_ cannot list peer mounts in GET /api/workspaces.
+		rMatWS := peerTestRequest(t, http.MethodGet, guestSrv.URL+"/api/workspaces", matToken, nil, nil)
+		var matWSList []handler.WorkspaceResponse
+		_ = json.NewDecoder(rMatWS.Body).Decode(&matWSList)
+		rMatWS.Body.Close()
+		for _, w := range matWSList {
+			if w.IsPeer {
+				t.Fatalf("mat_ GET /api/workspaces must not include peer mounts: %+v", w)
+			}
+		}
+
+		// mat_ cannot access peer mount via normal PeerProxy.
+		rMatProxy := peerTestRequest(t, http.MethodGet, guestSrv.URL+"/api/issues", matToken, map[string]string{"X-Workspace-Slug": mount.LocalSlug}, nil)
+		if rMatProxy.StatusCode != http.StatusNotFound && rMatProxy.StatusCode != http.StatusForbidden {
+			t.Fatalf("mat_ via PeerProxy = %d, want 403 or 404", rMatProxy.StatusCode)
+		}
+		rMatProxy.Body.Close()
+	})
+
+	// Also verify ClaimTask populates PeerWorkspaces for runtime owner when allow_agent_read=true.
+	t.Run("ClaimTaskPopulatesPeerWorkspaces", func(t *testing.T) {
+		var rtID, agID, localIssueID string
+		if err := testPool.QueryRow(ctx, `
+			INSERT INTO agent_runtime (workspace_id, name, runtime_mode, provider, status, device_info, metadata, owner_id)
+			VALUES ($1, 'claim-rt', 'local', 'codex', 'online', 'test', '{}', $2)
+			RETURNING id::text
+		`, guestLocalWS.ID, guestUser.ID).Scan(&rtID); err != nil {
+			t.Fatalf("insert claim runtime: %v", err)
+		}
+		if err := testPool.QueryRow(ctx, `
+			INSERT INTO agent (workspace_id, name, runtime_mode, runtime_id, owner_id)
+			VALUES ($1, 'claim-agent', 'local', $2, $3)
+			RETURNING id::text
+		`, guestLocalWS.ID, rtID, guestUser.ID).Scan(&agID); err != nil {
+			t.Fatalf("insert claim agent: %v", err)
+		}
+		if err := testPool.QueryRow(ctx, `
+			INSERT INTO issue (workspace_id, title, status, priority, creator_type, creator_id, number)
+			VALUES ($1, 'Claim Peer Brief Issue', 'todo', 'medium', 'member', $2, 2)
+			RETURNING id::text
+		`, guestLocalWS.ID, guestUser.ID).Scan(&localIssueID); err != nil {
+			t.Fatalf("insert claim issue: %v", err)
+		}
+		if _, err := testPool.Exec(ctx, `
+			INSERT INTO agent_task_queue (agent_id, runtime_id, issue_id, status, priority)
+			VALUES ($1, $2, $3, 'queued', 0)
+		`, agID, rtID, localIssueID); err != nil {
+			t.Fatalf("insert queued task: %v", err)
+		}
+		rawPAT, err := auth.GeneratePATToken()
+		if err != nil {
+			t.Fatalf("GeneratePATToken: %v", err)
+		}
+		if _, err := testPool.Exec(ctx, `
+			INSERT INTO personal_access_token (user_id, name, token_hash, token_prefix)
+			VALUES ($1, 'peer-claim-pat', $2, $3)
+		`, guestUser.ID, auth.HashToken(rawPAT), rawPAT[:12]); err != nil {
+			t.Fatalf("insert PAT: %v", err)
+		}
+
+		rClaim := peerTestRequest(t, http.MethodPost, guestSrv.URL+"/api/daemon/runtimes/"+rtID+"/tasks/claim", rawPAT, nil, map[string]any{})
+		if rClaim.StatusCode != http.StatusOK {
+			b, _ := io.ReadAll(rClaim.Body)
+			t.Fatalf("claim task = %d: %s", rClaim.StatusCode, b)
+		}
+		var claimed struct {
+			Task struct {
+				PeerWorkspaces []handler.PeerWorkspaceBrief `json:"peer_workspaces"`
+			} `json:"task"`
+		}
+		_ = json.NewDecoder(rClaim.Body).Decode(&claimed)
+		rClaim.Body.Close()
+		if len(claimed.Task.PeerWorkspaces) != 1 || claimed.Task.PeerWorkspaces[0].Slug != mount.LocalSlug || claimed.Task.PeerWorkspaces[0].Origin != hostSrv.URL {
+			t.Fatalf("expected claimed task PeerWorkspaces=[%s], got %+v", mount.LocalSlug, claimed.Task.PeerWorkspaces)
+		}
+	})
+
+	// --- 4. Host Revocation Marks Mount Revoked Immediately, Guest Disconnect Calls revoke-self ---
+	rGrants := peerTestRequest(t, http.MethodGet, hostSrv.URL+"/api/workspaces/"+util.UUIDToString(sharedWS.ID)+"/peer/grants", hostOwnerJWT, nil, nil)
+	var grants []handler.PeerGrantResponse
+	_ = json.NewDecoder(rGrants.Body).Decode(&grants)
+	rGrants.Body.Close()
+	var activeGrantID string
+	for _, g := range grants {
+		if g.RevokedAt == nil && g.PeerInstanceName == guestSrv.URL {
+			activeGrantID = g.ID
+			break
+		}
+	}
+	if activeGrantID == "" {
+		t.Fatalf("expected an active peer grant for %s on host, got %+v", guestSrv.URL, grants)
+	}
+
+	// Revoke on Host A.
+	rRev := peerTestRequest(t, http.MethodDelete, hostSrv.URL+"/api/workspaces/"+util.UUIDToString(sharedWS.ID)+"/peer/grants/"+activeGrantID, hostOwnerJWT, nil, nil)
+	if rRev.StatusCode != http.StatusNoContent {
+		t.Fatalf("revoke active grant = %d", rRev.StatusCode)
+	}
+	rRev.Body.Close()
+
+	// Next request via Guest B returns 401 and updates mount status to "revoked".
+	rAfter := peerTestRequest(t, http.MethodGet, guestSrv.URL+"/api/issues", guestJWT, map[string]string{"X-Workspace-Slug": mount.LocalSlug}, nil)
+	if rAfter.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("proxied GET after host revoke = %d, want 401", rAfter.StatusCode)
+	}
+	rAfter.Body.Close()
+
+	rMounts := peerTestRequest(t, http.MethodGet, guestSrv.URL+"/api/peer/mounts", guestJWT, nil, nil)
+	var mountsAfter []handler.PeerMountResponse
+	_ = json.NewDecoder(rMounts.Body).Decode(&mountsAfter)
+	rMounts.Body.Close()
+	if len(mountsAfter) != 1 || mountsAfter[0].Status != "revoked" {
+		t.Fatalf("expected mount status=revoked after 401, got %+v", mountsAfter)
+	}
+
+	// Reconnect cleanly, then test guest-side DELETE triggers host revoke-self.
+	rInv2 := peerTestRequest(t, http.MethodPost, hostSrv.URL+"/api/workspaces/"+util.UUIDToString(sharedWS.ID)+"/peer/invites", hostOwnerJWT, nil, map[string]any{
+		"invitee_email": guestUser.Email,
+		"role":          "member",
+		"access_mode":   "read_write",
+	})
+	var rwInv2 handler.PeerInviteResponse
+	_ = json.NewDecoder(rInv2.Body).Decode(&rwInv2)
+	rInv2.Body.Close()
+
+	rConn2 := peerTestRequest(t, http.MethodPost, guestSrv.URL+"/api/peer/mounts/connect", guestJWT, nil, map[string]any{
+		"pairing_code": rwInv2.PairingCode,
+	})
+	if rConn2.StatusCode != http.StatusCreated {
+		b, _ := io.ReadAll(rConn2.Body)
+		t.Fatalf("reconnect mount = %d: %s", rConn2.StatusCode, b)
+	}
+	var mount2 handler.PeerMountResponse
+	_ = json.NewDecoder(rConn2.Body).Decode(&mount2)
+	rConn2.Body.Close()
+
+	rDelMount := peerTestRequest(t, http.MethodDelete, guestSrv.URL+"/api/peer/mounts/"+mount2.ID, guestJWT, nil, nil)
+	if rDelMount.StatusCode != http.StatusNoContent {
+		t.Fatalf("delete mount = %d, want 204", rDelMount.StatusCode)
+	}
+	rDelMount.Body.Close()
+
+	// Verify all grants belonging to guestSrv on Host A are now revoked (including the one revoked via revoke-self).
+	rGrantsFinal := peerTestRequest(t, http.MethodGet, hostSrv.URL+"/api/workspaces/"+util.UUIDToString(sharedWS.ID)+"/peer/grants", hostOwnerJWT, nil, nil)
+	var grantsFinal []handler.PeerGrantResponse
+	_ = json.NewDecoder(rGrantsFinal.Body).Decode(&grantsFinal)
+	rGrantsFinal.Body.Close()
+	for _, g := range grantsFinal {
+		if g.PeerInstanceName == guestSrv.URL && g.RevokedAt == nil {
+			t.Fatalf("expected guestSrv grant %s to be revoked via revoke-self", g.ID)
+		}
+	}
+}

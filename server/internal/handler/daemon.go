@@ -3238,6 +3238,23 @@ func (h *Handler) buildClaimedTaskResponse(r *http.Request, task *db.AgentTaskQu
 				"error", err,
 			)
 		}
+		if peerMounts, err := h.Queries.ListAgentReadablePeerMountsByUser(r.Context(), runtime.OwnerID); err != nil {
+			slog.Warn("daemon claim: failed to load agent-readable peer mounts",
+				"runtime_id", runtimeID,
+				"owner_id", uuidToString(runtime.OwnerID),
+				"error", err,
+			)
+		} else if len(peerMounts) > 0 {
+			resp.PeerWorkspaces = make([]PeerWorkspaceBrief, 0, len(peerMounts))
+			for _, m := range peerMounts {
+				resp.PeerWorkspaces = append(resp.PeerWorkspaces, PeerWorkspaceBrief{
+					Slug:        m.LocalSlug,
+					Name:        m.RemoteWorkspaceName,
+					Description: m.RemoteDescription.String,
+					Origin:      m.RemoteServerUrl,
+				})
+			}
+		}
 	}
 
 	// Include workspace ID and repos so the daemon can set up worktrees.

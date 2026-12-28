@@ -45,6 +45,7 @@ import (
 	"github.com/multica-ai/multica/server/internal/integrations/wetalk"
 	obsmetrics "github.com/multica-ai/multica/server/internal/metrics"
 	"github.com/multica-ai/multica/server/internal/middleware"
+	"github.com/multica-ai/multica/server/internal/peer"
 	"github.com/multica-ai/multica/server/internal/projectaccess"
 	"github.com/multica-ai/multica/server/internal/realtime"
 	"github.com/multica-ai/multica/server/internal/seatcapacity"
@@ -1539,6 +1540,18 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 		logSecretboxGateDisabled("vcs integration", "MULTICA_VCS_SECRET_KEY", err)
 	}
 
+	// P2P cross-instance workspace sharing: encrypts remote mpt_ tokens at rest
+	// in peer_workspace_mounts. Uses MULTICA_PEER_SECRET_KEY first, falling back
+	// to a SHA-256 domain-separated derivation from MULTICA_VCS_SECRET_KEY.
+	if peerBox, keySource, err := peer.LoadSecretBox(); err == nil {
+		h.PeerSecretBox = peerBox
+		slog.Info("peer sharing enabled", "key_source", keySource)
+	} else {
+		slog.Info("peer sharing mount encryption disabled", "reason", err)
+	}
+	h.PeerHTTPClient = peer.NewHTTPClient(0, false)
+	h.PeerAssetClient = peer.NewHTTPClient(0, true)
+
 	// Plugin secrets use a dedicated deployment key. Keeping this separate from
 	// VCS and channel secrets gives operators an isolated rotation and blast
 	// radius; without it, saving a `secret` config field fails closed rather
@@ -1679,6 +1692,7 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 	// WebSocket
 	mc := &membershipChecker{queries: queries}
 	hub.SetMembershipChecker(mc)
+	hub.SetPeerTokenResolver(&peerTokenResolver{queries: queries})
 	pr := &patResolver{queries: queries, cache: patCache}
 	slugResolver := realtime.SlugResolver(func(ctx context.Context, slug string) (string, error) {
 		ws, err := queries.GetWorkspaceBySlug(ctx, slug)
@@ -1688,6 +1702,9 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 		return util.UUIDToString(ws.ID), nil
 	})
 	r.Get("/ws", func(w http.ResponseWriter, r *http.Request) {
+		if h.TryProxyPeerWebSocket(w, r, pr) {
+			return
+		}
 		realtime.HandleWebSocket(hub, mc, pr, slugResolver, w, r)
 	})
 
@@ -1759,6 +1776,11 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 	// Public share-link preview — no auth: shows the workspace name/slug and
 	// inviter so a not-yet-logged-in visitor can see what they're joining.
 	r.Get("/api/share-links/{code}", h.GetShareLinkInfo)
+
+	// P2P cross-instance handshake endpoints (outside Auth: authenticated by
+	// one-time pairing code or Bearer mpt_ peer token).
+	r.Post("/api/peer/pair/redeem", h.RedeemPeerInvite)
+	r.Post("/api/peer/grants/revoke-self", h.RevokeSelfPeerGrant)
 
 	// Webhook ingress for autopilots. Outside the authenticated group on
 	// purpose: the bearer token in the URL path IS the credential. Workspace
@@ -1926,9 +1948,36 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 		// string (Desktop, mobile). Browsers get theirs re-issued inline by
 		// middleware.Auth and never call this (MUL-7436).
 		r.Post("/api/auth/refresh", h.RefreshSession)
-		r.Post("/api/upload-file", h.UploadFile)
+		r.With(h.PeerProxyMiddleware).Post("/api/upload-file", h.UploadFile)
 		r.Post("/api/feedback", h.CreateFeedback)
 		r.With(handler.RequireHumanActor).Post("/api/client-usage", h.UpsertClientUsage)
+
+		// Guest-side P2P mount management (human actors only) and same-origin
+		// authenticated asset proxy for remote attachments & avatars.
+		r.Route("/api/peer/mounts", func(r chi.Router) {
+			r.With(handler.RequireHumanActor).Get("/", h.ListPeerMounts)
+			r.With(handler.RequireHumanActor).Post("/connect", h.ConnectPeerMount)
+			r.With(handler.RequireHumanActor).Patch("/{mountId}", h.UpdatePeerMount)
+			r.With(handler.RequireHumanActor).Delete("/{mountId}", h.DeletePeerMount)
+			r.Get("/{mountId}/assets/*", h.ProxyPeerAsset)
+		})
+
+		// Agent read-only peer context gateway (strictly GET-only; allows mat_).
+		r.Route("/api/peer/context", func(r chi.Router) {
+			r.Get("/workspaces", h.ListPeerContextWorkspaces)
+			r.Route("/{slug}", func(r chi.Router) {
+				r.Get("/workspace", h.GetPeerContextWorkspace)
+				r.Get("/issues", h.ListPeerContextIssues)
+				r.Get("/issues/search", h.SearchPeerContextIssues)
+				r.Get("/issues/{issueId}", h.GetPeerContextIssue)
+				r.Get("/issues/{issueId}/comments", h.ListPeerContextIssueComments)
+				r.Get("/projects", h.ListPeerContextProjects)
+				r.Get("/projects/{projectId}", h.GetPeerContextProject)
+				r.Get("/docs", h.ListPeerContextDocs)
+				r.Get("/docs/search", h.SearchPeerContextDocs)
+				r.Get("/docs/{docId}", h.GetPeerContextDoc)
+			})
+		})
 
 		// Note (MUL-4309): the generic OpenAI-compatible passthrough endpoints
 		// (POST /api/llm/v1/chat/completions[/stream]) were intentionally
@@ -1962,221 +2011,235 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 			r.Get("/", h.ListWorkspaces)
 			r.Post("/", h.CreateWorkspace)
 			r.Route("/{id}", func(r chi.Router) {
-				// Member-level access
-				r.Group(func(r chi.Router) {
-					r.Use(middleware.RequireWorkspaceMemberFromURL(queries, "id"))
-					r.Get("/", h.GetWorkspace)
-					r.Put("/pin", h.SetWorkspacePinned)
-					r.Get("/members", h.ListMembersWithUser)
-					// Paid-feature states for read-only and upgrade UI; the
-					// server enforces on every write regardless.
-					r.Get("/features", h.GetWorkspaceFeatures)
-					// The plan's member limit for upgrade UI; every admission
-					// is checked on the server regardless.
-					r.Get("/member-limit", h.GetMemberLimit)
-					r.Get("/storage-usage", h.GetStorageUsage)
-					r.Get("/app-call-usage", h.GetAppCallUsage)
-					r.Post("/leave", h.LeaveWorkspace)
-					r.Get("/invitations", h.ListWorkspaceInvitations)
-					// Listing GitHub installations is member-visible so the
-					// integrations tab no longer renders blank for non-admins;
-					// the handler strips the management handle and adds a
-					// can_manage hint so the UI can gate connect/disconnect.
-					r.Get("/github/installations", h.ListGitHubInstallations)
-					// VCS connections (Forgejo / Gitea / GitLab) — member-visible
-					// for the same reason as GitHub installations; connect /
-					// disconnect are admin-gated in the group below.
-					r.Get("/vcs/connections", h.ListVCSConnections)
-					r.Get("/qoder", h.GetQoderConnection)
-					r.Get("/qoder/agents", h.ListQoderAgents)
-					// Custom runtime profiles — listing/reading is member-visible
-					// (the Runtime page renders for everyone; create/edit/delete
-					// are admin-gated below).
-					r.Get("/runtime-profiles", h.ListRuntimeProfiles)
-					r.Get("/runtime-profiles/{profileId}", h.GetRuntimeProfile)
-					// The workspace MCP library — member-visible so an agent
-					// owner can see what is available to add to their agent.
-					// The payload is names and transports only; the stored
-					// entries are write-only.
-					r.Get("/mcp-servers", h.ListWorkspaceMcpServers)
-					// Installed Plugins are member-visible so a member can
-					// see what is mounted in their workspace and which scopes
-					// it holds; install / configure / remove stay admin-only.
-					r.Get("/plugins", h.ListPlugins)
-					// One short-lived hosted surface launch. Member-visible
-					// because opening an issue is what asks for it; executable
-					// bytes stay off the authenticated app/API origin.
-					r.Get("/plugins/{installationId}/surfaces/{surfaceKey}/launch", h.GetPluginSurfaceLaunch)
-				})
-				// Admin-level access
-				r.Group(func(r chi.Router) {
+				// Host-side P2P sharing management is strictly local (never
+				// proxied to a peer) and human-only.
+				r.Route("/peer", func(r chi.Router) {
+					r.Use(handler.RequireHumanActor)
 					r.Use(middleware.RequireWorkspaceRoleFromURL(queries, "id", "owner", "admin"))
-					r.Put("/", h.UpdateWorkspace)
-					r.Patch("/", h.UpdateWorkspace)
-					r.Post("/members", h.CreateInvitation)
-					r.Route("/members/{memberId}", func(r chi.Router) {
-						r.Patch("/", h.UpdateMember)
-						r.Delete("/", h.DeleteMember)
-						r.Put("/projects", h.SetMemberProjects)
+					r.Post("/invites", h.CreatePeerInvite)
+					r.Get("/invites", h.ListPeerInvites)
+					r.Delete("/invites/{inviteId}", h.RevokePeerInvite)
+					r.Get("/grants", h.ListPeerGrants)
+					r.Delete("/grants/{grantId}", h.RevokePeerGrant)
+				})
+				r.Group(func(r chi.Router) {
+					r.Use(h.PeerProxyMiddleware)
+					// Member-level access
+					r.Group(func(r chi.Router) {
+						r.Use(middleware.RequireWorkspaceMemberFromURL(queries, "id"))
+						r.Get("/", h.GetWorkspace)
+						r.Put("/pin", h.SetWorkspacePinned)
+						r.Get("/members", h.ListMembersWithUser)
+						// Paid-feature states for read-only and upgrade UI; the
+						// server enforces on every write regardless.
+						r.Get("/features", h.GetWorkspaceFeatures)
+						// The plan's member limit for upgrade UI; every admission
+						// is checked on the server regardless.
+						r.Get("/member-limit", h.GetMemberLimit)
+						r.Get("/storage-usage", h.GetStorageUsage)
+						r.Get("/app-call-usage", h.GetAppCallUsage)
+						r.Post("/leave", h.LeaveWorkspace)
+						r.Get("/invitations", h.ListWorkspaceInvitations)
+						// Listing GitHub installations is member-visible so the
+						// integrations tab no longer renders blank for non-admins;
+						// the handler strips the management handle and adds a
+						// can_manage hint so the UI can gate connect/disconnect.
+						r.Get("/github/installations", h.ListGitHubInstallations)
+						// VCS connections (Forgejo / Gitea / GitLab) — member-visible
+						// for the same reason as GitHub installations; connect /
+						// disconnect are admin-gated in the group below.
+						r.Get("/vcs/connections", h.ListVCSConnections)
+						r.Get("/qoder", h.GetQoderConnection)
+						r.Get("/qoder/agents", h.ListQoderAgents)
+						// Custom runtime profiles — listing/reading is member-visible
+						// (the Runtime page renders for everyone; create/edit/delete
+						// are admin-gated below).
+						r.Get("/runtime-profiles", h.ListRuntimeProfiles)
+						r.Get("/runtime-profiles/{profileId}", h.GetRuntimeProfile)
+						// The workspace MCP library — member-visible so an agent
+						// owner can see what is available to add to their agent.
+						// The payload is names and transports only; the stored
+						// entries are write-only.
+						r.Get("/mcp-servers", h.ListWorkspaceMcpServers)
+						// Installed Plugins are member-visible so a member can
+						// see what is mounted in their workspace and which scopes
+						// it holds; install / configure / remove stay admin-only.
+						r.Get("/plugins", h.ListPlugins)
+						// One short-lived hosted surface launch. Member-visible
+						// because opening an issue is what asks for it; executable
+						// bytes stay off the authenticated app/API origin.
+						r.Get("/plugins/{installationId}/surfaces/{surfaceKey}/launch", h.GetPluginSurfaceLaunch)
 					})
-					r.Delete("/invitations/{invitationId}", h.RevokeInvitation)
-					// Curating the shared MCP library is an admin action.
-					// Creating an entry binds it to no agent; an agent owner
-					// adds it to their own agent through the agent routes.
-					r.Post("/mcp-servers", h.CreateWorkspaceMcpServer)
-					r.Put("/mcp-servers/{serverId}", h.UpdateWorkspaceMcpServer)
-					r.Delete("/mcp-servers/{serverId}", h.DeleteWorkspaceMcpServer)
-					r.Post("/share-links", h.CreateShareLink)
-					r.Delete("/share-links/{linkId}", h.RevokeShareLink)
-					r.Get("/share-links", h.ListShareLinks)
-					// Custom runtime profile mutations (admin-only).
-					r.Post("/runtime-profiles", h.CreateRuntimeProfile)
-					r.Patch("/runtime-profiles/{profileId}", h.UpdateRuntimeProfile)
-					r.Put("/runtime-profiles/{profileId}", h.UpdateRuntimeProfile)
-					r.Delete("/runtime-profiles/{profileId}", h.DeleteRuntimeProfile)
-					// Publishing. The author uploads an artifact bundle and we
-					// store it; a version is immutable once published, so
-					// there is no update route here by design.
-					r.Get("/plugins/packages", h.ListPluginPackages)
-					// Machine credentials inherit their owner's role, but
-					// plugin consent also requires a human credential.
-					r.With(handler.RequireHumanActor).Post("/plugins/packages", h.PublishPluginPackage)
-					r.With(handler.RequireHumanActor).Post("/plugins/packages/local", h.PublishLocalPluginPackage)
-					r.With(handler.RequireHumanActor).Delete("/plugins/packages/{packageId}", h.DeletePluginPackage)
-					// Installing a Plugin is two steps on purpose: preview
-					// reads the published version's manifest and returns the
-					// scope list without writing anything, so the consent
-					// screen has something to show before an installation
-					// exists. Both steps name the same version id, which is
-					// what makes the approved manifest and the running code
-					// the same artifact.
-					r.With(handler.RequireHumanActor).Post("/plugins/preview", h.PreviewPlugin)
-					r.With(handler.RequireHumanActor).Post("/plugins", h.InstallPlugin)
-					r.Get("/plugins/{installationId}/invocations", h.ListPluginInvocations)
-					r.With(handler.RequireHumanActor).Post("/plugins/{installationId}/token", h.RotatePluginToken)
-					r.With(handler.RequireHumanActor).Delete("/plugins/{installationId}/token", h.RevokePluginToken)
-					// mcp-transport approval. Discovery adopts nothing; the PUT
-					// is the grant, and it pins the tools by schema digest.
-					r.Get("/plugins/{installationId}/mcp/{hookKey}/tools", h.ListPluginMCPTools)
-					r.With(handler.RequireHumanActor).Put("/plugins/{installationId}/mcp/{hookKey}/tools", h.ApprovePluginMCPTools)
-					r.With(handler.RequireHumanActor).Put("/plugins/{installationId}/config", h.ConfigurePlugin)
-					r.With(handler.RequireHumanActor).Post("/plugins/{installationId}/enable", h.EnablePlugin)
-					r.With(handler.RequireHumanActor).Post("/plugins/{installationId}/disable", h.DisablePlugin)
-					r.With(handler.RequireHumanActor).Delete("/plugins/{installationId}", h.UninstallPlugin)
-				})
-				// Owner-only access
-				r.With(middleware.RequireWorkspaceRoleFromURL(queries, "id", "owner")).Delete("/", h.DeleteWorkspace)
+					// Admin-level access
+					r.Group(func(r chi.Router) {
+						r.Use(middleware.RequireWorkspaceRoleFromURL(queries, "id", "owner", "admin"))
+						r.Put("/", h.UpdateWorkspace)
+						r.Patch("/", h.UpdateWorkspace)
+						r.Post("/members", h.CreateInvitation)
+						r.Route("/members/{memberId}", func(r chi.Router) {
+							r.Patch("/", h.UpdateMember)
+							r.Delete("/", h.DeleteMember)
+							r.Put("/projects", h.SetMemberProjects)
+						})
+						r.Delete("/invitations/{invitationId}", h.RevokeInvitation)
+						// Curating the shared MCP library is an admin action.
+						// Creating an entry binds it to no agent; an agent owner
+						// adds it to their own agent through the agent routes.
+						r.Post("/mcp-servers", h.CreateWorkspaceMcpServer)
+						r.Put("/mcp-servers/{serverId}", h.UpdateWorkspaceMcpServer)
+						r.Delete("/mcp-servers/{serverId}", h.DeleteWorkspaceMcpServer)
+						r.Post("/share-links", h.CreateShareLink)
+						r.Delete("/share-links/{linkId}", h.RevokeShareLink)
+						r.Get("/share-links", h.ListShareLinks)
+						// Custom runtime profile mutations (admin-only).
+						r.Post("/runtime-profiles", h.CreateRuntimeProfile)
+						r.Patch("/runtime-profiles/{profileId}", h.UpdateRuntimeProfile)
+						r.Put("/runtime-profiles/{profileId}", h.UpdateRuntimeProfile)
+						r.Delete("/runtime-profiles/{profileId}", h.DeleteRuntimeProfile)
+						// Publishing. The author uploads an artifact bundle and we
+						// store it; a version is immutable once published, so
+						// there is no update route here by design.
+						r.Get("/plugins/packages", h.ListPluginPackages)
+						// Machine credentials inherit their owner's role, but
+						// plugin consent also requires a human credential.
+						r.With(handler.RequireHumanActor).Post("/plugins/packages", h.PublishPluginPackage)
+						r.With(handler.RequireHumanActor).Post("/plugins/packages/local", h.PublishLocalPluginPackage)
+						r.With(handler.RequireHumanActor).Delete("/plugins/packages/{packageId}", h.DeletePluginPackage)
+						// Installing a Plugin is two steps on purpose: preview
+						// reads the published version's manifest and returns the
+						// scope list without writing anything, so the consent
+						// screen has something to show before an installation
+						// exists. Both steps name the same version id, which is
+						// what makes the approved manifest and the running code
+						// the same artifact.
+						r.With(handler.RequireHumanActor).Post("/plugins/preview", h.PreviewPlugin)
+						r.With(handler.RequireHumanActor).Post("/plugins", h.InstallPlugin)
+						r.Get("/plugins/{installationId}/invocations", h.ListPluginInvocations)
+						r.With(handler.RequireHumanActor).Post("/plugins/{installationId}/token", h.RotatePluginToken)
+						r.With(handler.RequireHumanActor).Delete("/plugins/{installationId}/token", h.RevokePluginToken)
+						// mcp-transport approval. Discovery adopts nothing; the PUT
+						// is the grant, and it pins the tools by schema digest.
+						r.Get("/plugins/{installationId}/mcp/{hookKey}/tools", h.ListPluginMCPTools)
+						r.With(handler.RequireHumanActor).Put("/plugins/{installationId}/mcp/{hookKey}/tools", h.ApprovePluginMCPTools)
+						r.With(handler.RequireHumanActor).Put("/plugins/{installationId}/config", h.ConfigurePlugin)
+						r.With(handler.RequireHumanActor).Post("/plugins/{installationId}/enable", h.EnablePlugin)
+						r.With(handler.RequireHumanActor).Post("/plugins/{installationId}/disable", h.DisablePlugin)
+						r.With(handler.RequireHumanActor).Delete("/plugins/{installationId}", h.UninstallPlugin)
+					})
+					// Owner-only access
+					r.With(middleware.RequireWorkspaceRoleFromURL(queries, "id", "owner")).Delete("/", h.DeleteWorkspace)
 
-				// GitHub integration — connect / disconnect remain admin-only;
-				// the read-only list endpoint lives in the member-level group
-				// above so non-admins can see the workspace's connection state.
-				r.Group(func(r chi.Router) {
-					r.Use(middleware.RequireWorkspaceRoleFromURL(queries, "id", "owner", "admin"))
-					r.Get("/github/connect", h.GitHubConnect)
-					r.Get("/github/installations/{installationId}/repositories", h.ListGitHubInstallationRepositories)
-					r.Delete("/github/installations/{installationId}", h.DeleteGitHubInstallation)
-					// VCS connect / disconnect / webhook regeneration (admin-only).
-					r.Post("/vcs/connections", h.ConnectVCS)
-					r.Put("/qoder", h.SaveQoderConnection)
-					r.Post("/qoder/check", h.CheckQoderConnection)
-					r.Post("/qoder/environments", h.ListQoderEnvironments)
-					r.Post("/qoder/stop", h.StopQoderConnection)
-					r.Post("/qoder/resume", h.ResumeQoderConnection)
-					r.Delete("/qoder", h.DisconnectQoderConnection)
-					r.Post("/vcs/connections/{connectionId}/rotate-webhook", h.RotateVCSConnectionWebhook)
-					r.Delete("/vcs/connections/{connectionId}", h.DeleteVCSConnection)
-				})
+					// GitHub integration — connect / disconnect remain admin-only;
+					// the read-only list endpoint lives in the member-level group
+					// above so non-admins can see the workspace's connection state.
+					r.Group(func(r chi.Router) {
+						r.Use(middleware.RequireWorkspaceRoleFromURL(queries, "id", "owner", "admin"))
+						r.Get("/github/connect", h.GitHubConnect)
+						r.Get("/github/installations/{installationId}/repositories", h.ListGitHubInstallationRepositories)
+						r.Delete("/github/installations/{installationId}", h.DeleteGitHubInstallation)
+						// VCS connect / disconnect / webhook regeneration (admin-only).
+						r.Post("/vcs/connections", h.ConnectVCS)
+						r.Put("/qoder", h.SaveQoderConnection)
+						r.Post("/qoder/check", h.CheckQoderConnection)
+						r.Post("/qoder/environments", h.ListQoderEnvironments)
+						r.Post("/qoder/stop", h.StopQoderConnection)
+						r.Post("/qoder/resume", h.ResumeQoderConnection)
+						r.Delete("/qoder", h.DisconnectQoderConnection)
+						r.Post("/vcs/connections/{connectionId}/rotate-webhook", h.RotateVCSConnectionWebhook)
+						r.Delete("/vcs/connections/{connectionId}", h.DeleteVCSConnection)
+					})
 
-				// Lark integration. Every endpoint here only requires
-				// workspace membership at the router; the real authorization
-				// is per-agent and enforced inside each handler via
-				// canManageAgent (agent owner OR workspace owner/admin), so an
-				// agent's owner can bind/manage their own agent's Bot without
-				// being a workspace admin (MUL-4213). The router can't make
-				// that call itself: begin identifies the agent by an
-				// `agent_id` query param and revoke by an installation id,
-				// neither of which is a URL param the role middleware sees.
-				//   - Listing stays member-visible (same rationale as GitHub:
-				//     the Integrations tab must render for non-admins so they
-				//     see "wired up by whom").
-				//   - Begin / status / revoke each load the target agent and
-				//     run canManageAgent (status gates on the session
-				//     initiator or an admin) before doing anything.
-				r.Group(func(r chi.Router) {
-					r.Use(middleware.RequireWorkspaceMemberFromURL(queries, "id"))
-					r.Get("/lark/installations", h.ListLarkInstallations)
-					r.Delete("/lark/installations/{installationId}", h.RevokeLarkInstallation)
-					// Device-flow scan-to-install. Begin opens a new
-					// registration session against Lark and returns
-					// the QR-code URL; the frontend dialog then polls
-					// /install/{sessionId}/status until success or
-					// terminal failure.
-					r.Post("/lark/install/begin", h.BeginLarkInstall)
-					r.Get("/lark/install/{sessionId}/status", h.GetLarkInstallStatus)
-				})
+					// Lark integration. Every endpoint here only requires
+					// workspace membership at the router; the real authorization
+					// is per-agent and enforced inside each handler via
+					// canManageAgent (agent owner OR workspace owner/admin), so an
+					// agent's owner can bind/manage their own agent's Bot without
+					// being a workspace admin (MUL-4213). The router can't make
+					// that call itself: begin identifies the agent by an
+					// `agent_id` query param and revoke by an installation id,
+					// neither of which is a URL param the role middleware sees.
+					//   - Listing stays member-visible (same rationale as GitHub:
+					//     the Integrations tab must render for non-admins so they
+					//     see "wired up by whom").
+					//   - Begin / status / revoke each load the target agent and
+					//     run canManageAgent (status gates on the session
+					//     initiator or an admin) before doing anything.
+					r.Group(func(r chi.Router) {
+						r.Use(middleware.RequireWorkspaceMemberFromURL(queries, "id"))
+						r.Get("/lark/installations", h.ListLarkInstallations)
+						r.Delete("/lark/installations/{installationId}", h.RevokeLarkInstallation)
+						// Device-flow scan-to-install. Begin opens a new
+						// registration session against Lark and returns
+						// the QR-code URL; the frontend dialog then polls
+						// /install/{sessionId}/status until success or
+						// terminal failure.
+						r.Post("/lark/install/begin", h.BeginLarkInstall)
+						r.Get("/lark/install/{sessionId}/status", h.GetLarkInstallStatus)
+					})
 
-				// Slack integration (MUL-3666). Same admin/member split as
-				// Lark: listing is member-visible; OAuth begin + revoke are
-				// admin-only. The OAuth callback itself is a public route (it is
-				// hit by Slack's browser redirect with no workspace in the path)
-				// and is registered outside this workspace group.
-				r.Group(func(r chi.Router) {
-					r.Use(middleware.RequireWorkspaceMemberFromURL(queries, "id"))
-					r.Get("/slack/installations", h.ListSlackInstallations)
-					r.Get("/wecom/installations", h.ListWecomInstallations)
-				})
-				r.Group(func(r chi.Router) {
-					r.Use(middleware.RequireWorkspaceRoleFromURL(queries, "id", "owner", "admin"))
-					r.Delete("/slack/installations/{installationId}", h.RevokeSlackInstallation)
-					r.Post("/slack/install/byo", h.RegisterSlackBYO)
-					r.Delete("/wecom/installations/{installationId}", h.RevokeWecomInstallation)
-					r.Post("/wecom/install/byo", h.RegisterWecomBYO)
-					// Scan-code install creates and binds a bot, so it sits with
-					// the manual install and the revoke: whoever can connect a
-					// bot this way can also disconnect it.
-					r.Post("/wecom/install/begin", h.BeginWecomInstall)
-					r.Get("/wecom/install/{sessionId}", h.GetWecomInstallStatus)
-				})
+					// Slack integration (MUL-3666). Same admin/member split as
+					// Lark: listing is member-visible; OAuth begin + revoke are
+					// admin-only. The OAuth callback itself is a public route (it is
+					// hit by Slack's browser redirect with no workspace in the path)
+					// and is registered outside this workspace group.
+					r.Group(func(r chi.Router) {
+						r.Use(middleware.RequireWorkspaceMemberFromURL(queries, "id"))
+						r.Get("/slack/installations", h.ListSlackInstallations)
+						r.Get("/wecom/installations", h.ListWecomInstallations)
+					})
+					r.Group(func(r chi.Router) {
+						r.Use(middleware.RequireWorkspaceRoleFromURL(queries, "id", "owner", "admin"))
+						r.Delete("/slack/installations/{installationId}", h.RevokeSlackInstallation)
+						r.Post("/slack/install/byo", h.RegisterSlackBYO)
+						r.Delete("/wecom/installations/{installationId}", h.RevokeWecomInstallation)
+						r.Post("/wecom/install/byo", h.RegisterWecomBYO)
+						// Scan-code install creates and binds a bot, so it sits with
+						// the manual install and the revoke: whoever can connect a
+						// bot this way can also disconnect it.
+						r.Post("/wecom/install/begin", h.BeginWecomInstall)
+						r.Get("/wecom/install/{sessionId}", h.GetWecomInstallStatus)
+					})
 
-				r.Group(func(r chi.Router) {
-					r.Use(middleware.RequireWorkspaceMemberFromURL(queries, "id"))
-					r.Get("/dingtalk/installations", h.ListDingTalkInstallations)
-					r.Get("/dingtalk/groups", h.ListDingTalkGroups)
-					r.Delete("/dingtalk/installations/{installationId}/groups/{conversationId}", h.ForgetDingTalkGroup)
-					r.Delete("/dingtalk/installations/{installationId}", h.RevokeDingTalkInstallation)
-					r.Post("/dingtalk/install/byo", h.RegisterDingTalkBYO)
-				})
+					r.Group(func(r chi.Router) {
+						r.Use(middleware.RequireWorkspaceMemberFromURL(queries, "id"))
+						r.Get("/dingtalk/installations", h.ListDingTalkInstallations)
+						r.Get("/dingtalk/groups", h.ListDingTalkGroups)
+						r.Delete("/dingtalk/installations/{installationId}/groups/{conversationId}", h.ForgetDingTalkGroup)
+						r.Delete("/dingtalk/installations/{installationId}", h.RevokeDingTalkInstallation)
+						r.Post("/dingtalk/install/byo", h.RegisterDingTalkBYO)
+					})
 
-				r.Group(func(r chi.Router) {
-					r.Use(middleware.RequireWorkspaceMemberFromURL(queries, "id"))
-					r.Get("/weixin/installations", h.ListWeixinInstallations)
-					r.Post("/weixin/logins", h.BeginWeixinLogin)
-					r.Post("/weixin/logins/{loginId}/poll", h.PollWeixinLogin)
-					r.Delete("/weixin/logins/{loginId}", h.CancelWeixinLogin)
-					r.Delete("/weixin/installations/{installationId}", h.RevokeWeixinInstallation)
-				})
+					r.Group(func(r chi.Router) {
+						r.Use(middleware.RequireWorkspaceMemberFromURL(queries, "id"))
+						r.Get("/weixin/installations", h.ListWeixinInstallations)
+						r.Post("/weixin/logins", h.BeginWeixinLogin)
+						r.Post("/weixin/logins/{loginId}/poll", h.PollWeixinLogin)
+						r.Delete("/weixin/logins/{loginId}", h.CancelWeixinLogin)
+						r.Delete("/weixin/installations/{installationId}", h.RevokeWeixinInstallation)
+					})
 
-				// Telegram integration. Same admin/member split as Slack:
-				// listing is member-visible; install + revoke are admin-only.
-				r.Group(func(r chi.Router) {
-					r.Use(middleware.RequireWorkspaceMemberFromURL(queries, "id"))
-					r.Get("/telegram/installations", h.ListTelegramInstallations)
-				})
-				r.Group(func(r chi.Router) {
-					r.Use(middleware.RequireWorkspaceRoleFromURL(queries, "id", "owner", "admin"))
-					r.Delete("/telegram/installations/{installationId}", h.RevokeTelegramInstallation)
-					r.Post("/telegram/install", h.RegisterTelegramBot)
-				})
+					// Telegram integration. Same admin/member split as Slack:
+					// listing is member-visible; install + revoke are admin-only.
+					r.Group(func(r chi.Router) {
+						r.Use(middleware.RequireWorkspaceMemberFromURL(queries, "id"))
+						r.Get("/telegram/installations", h.ListTelegramInstallations)
+					})
+					r.Group(func(r chi.Router) {
+						r.Use(middleware.RequireWorkspaceRoleFromURL(queries, "id", "owner", "admin"))
+						r.Delete("/telegram/installations/{installationId}", h.RevokeTelegramInstallation)
+						r.Post("/telegram/install", h.RegisterTelegramBot)
+					})
 
-				// WeTalk integration: member-visible list; admin-only install + revoke.
-				r.Group(func(r chi.Router) {
-					r.Use(middleware.RequireWorkspaceMemberFromURL(queries, "id"))
-					r.Get("/wetalk/installations", h.ListWeTalkInstallations)
-				})
-				r.Group(func(r chi.Router) {
-					r.Use(middleware.RequireWorkspaceRoleFromURL(queries, "id", "owner", "admin"))
-					r.Delete("/wetalk/installations/{installationId}", h.RevokeWeTalkInstallation)
-					r.Post("/wetalk/install", h.RegisterWeTalkBot)
+					// WeTalk integration: member-visible list; admin-only install + revoke.
+					r.Group(func(r chi.Router) {
+						r.Use(middleware.RequireWorkspaceMemberFromURL(queries, "id"))
+						r.Get("/wetalk/installations", h.ListWeTalkInstallations)
+					})
+					r.Group(func(r chi.Router) {
+						r.Use(middleware.RequireWorkspaceRoleFromURL(queries, "id", "owner", "admin"))
+						r.Delete("/wetalk/installations/{installationId}", h.RevokeWeTalkInstallation)
+						r.Post("/wetalk/install", h.RegisterWeTalkBot)
+					})
 				})
 			})
 		})
@@ -2305,6 +2368,7 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 
 		// --- Workspace-scoped routes (all require workspace membership) ---
 		r.Group(func(r chi.Router) {
+			r.Use(h.PeerProxyMiddleware)
 			r.Use(middleware.RequireWorkspaceMember(queries))
 
 			// Assignee frequency
@@ -3122,6 +3186,21 @@ func (pr *patResolver) ResolveToken(ctx context.Context, token string) (string, 
 	go pr.queries.UpdatePersonalAccessTokenLastUsed(context.Background(), pat.ID)
 
 	return userID, true
+}
+
+// peerTokenResolver implements realtime.PeerTokenResolver using PostgreSQL
+// directly so revoked mpt_ tokens fail immediately.
+type peerTokenResolver struct {
+	queries *db.Queries
+}
+
+func (r *peerTokenResolver) ResolvePeerToken(ctx context.Context, token string) (string, string, string, bool) {
+	grant, err := r.queries.GetActivePeerGrantByTokenHash(ctx, auth.HashToken(token))
+	if err != nil {
+		return "", "", "", false
+	}
+	go r.queries.UpdatePeerGrantLastUsed(context.Background(), grant.ID)
+	return util.UUIDToString(grant.UserID), util.UUIDToString(grant.WorkspaceID), grant.Role, true
 }
 
 // parseUUID is a thin alias for util.MustParseUUID. Call sites here are all

@@ -1642,6 +1642,59 @@ type NotificationPreference struct {
 	UpdatedAt   pgtype.Timestamptz `json:"updated_at"`
 }
 
+type PeerGrant struct {
+	ID               pgtype.UUID        `json:"id"`
+	WorkspaceID      pgtype.UUID        `json:"workspace_id"`
+	InviteID         pgtype.UUID        `json:"invite_id"`
+	UserID           pgtype.UUID        `json:"user_id"`
+	InviteeEmail     string             `json:"invitee_email"`
+	PeerInstanceName string             `json:"peer_instance_name"`
+	Role             string             `json:"role"`
+	AccessMode       string             `json:"access_mode"`
+	TokenHash        string             `json:"token_hash"`
+	TokenPrefix      string             `json:"token_prefix"`
+	LastUsedAt       pgtype.Timestamptz `json:"last_used_at"`
+	RevokedAt        pgtype.Timestamptz `json:"revoked_at"`
+	CreatedAt        pgtype.Timestamptz `json:"created_at"`
+}
+
+type PeerInvite struct {
+	ID           pgtype.UUID        `json:"id"`
+	WorkspaceID  pgtype.UUID        `json:"workspace_id"`
+	CreatedBy    pgtype.UUID        `json:"created_by"`
+	InviteeEmail string             `json:"invitee_email"`
+	Role         string             `json:"role"`
+	AccessMode   string             `json:"access_mode"`
+	CodeHash     string             `json:"code_hash"`
+	ExpiresAt    pgtype.Timestamptz `json:"expires_at"`
+	RedeemedAt   pgtype.Timestamptz `json:"redeemed_at"`
+	RevokedAt    pgtype.Timestamptz `json:"revoked_at"`
+	CreatedAt    pgtype.Timestamptz `json:"created_at"`
+}
+
+type PeerWorkspaceMount struct {
+	ID                  pgtype.UUID        `json:"id"`
+	UserID              pgtype.UUID        `json:"user_id"`
+	RemoteServerUrl     string             `json:"remote_server_url"`
+	RemoteWorkspaceID   pgtype.UUID        `json:"remote_workspace_id"`
+	RemoteWorkspaceSlug string             `json:"remote_workspace_slug"`
+	LocalSlug           string             `json:"local_slug"`
+	RemoteWorkspaceName string             `json:"remote_workspace_name"`
+	RemoteIssuePrefix   string             `json:"remote_issue_prefix"`
+	RemoteDescription   pgtype.Text        `json:"remote_description"`
+	RemoteAvatarUrl     pgtype.Text        `json:"remote_avatar_url"`
+	RemoteUserID        pgtype.UUID        `json:"remote_user_id"`
+	RemoteGrantID       pgtype.UUID        `json:"remote_grant_id"`
+	Role                string             `json:"role"`
+	AccessMode          string             `json:"access_mode"`
+	EncryptedToken      []byte             `json:"encrypted_token"`
+	AllowAgentRead      bool               `json:"allow_agent_read"`
+	Status              string             `json:"status"`
+	LastError           pgtype.Text        `json:"last_error"`
+	CreatedAt           pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt           pgtype.Timestamptz `json:"updated_at"`
+}
+
 type PersonalAccessToken struct {
 	ID          pgtype.UUID        `json:"id"`
 	UserID      pgtype.UUID        `json:"user_id"`

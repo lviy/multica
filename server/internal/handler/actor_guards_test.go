@@ -59,6 +59,10 @@ func TestRequireHumanActor_BlocksMachineCredentials(t *testing.T) {
 		// of machine credential as mat_ for billing-authorization
 		// purposes.
 		{name: "cloud_pat", actorSource: "cloud_pat"},
+		// mpt_ cross-instance peer token — set in middleware/auth.go's mpt_
+		// branch. A remote peer visitor must never hit account-level or host
+		// peer-management endpoints.
+		{name: "peer_token", actorSource: "peer_token"},
 	}
 
 	for _, tc := range cases {

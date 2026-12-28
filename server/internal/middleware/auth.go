@@ -67,6 +67,7 @@ func Auth(queries *db.Queries, patCache *auth.PATCache, cloudPAT *auth.CloudPATV
 			// to convince a downstream handler that its request came
 			// from a non-task-token path.
 			r.Header.Del("X-Actor-Source")
+			r.Header.Del("X-Peer-Grant-Role")
 
 			// Agent identity is server-set for exactly the same reason,
 			// and the rest of the codebase already assumes it (see
@@ -129,7 +130,10 @@ func Auth(queries *db.Queries, patCache *auth.PATCache, cloudPAT *auth.CloudPATV
 				// below erases what the client asked for. Silently
 				// swapping the target let a request for workspace B run
 				// against A (GitHub #9403).
-				if checkTaskTokenWorkspaceTarget(w, r, queries, boundWorkspaceID) {
+				// Exception: /api/peer/context/* is the read-only peer
+				// context gateway; it ignores local workspace selectors and
+				// enforces allow_agent_read per mount in its own handler.
+				if !strings.HasPrefix(r.URL.Path, "/api/peer/context/") && checkTaskTokenWorkspaceTarget(w, r, queries, boundWorkspaceID) {
 					return
 				}
 				r.Header.Set("X-User-ID", userID)
@@ -142,6 +146,49 @@ func Auth(queries *db.Queries, patCache *auth.PATCache, cloudPAT *auth.CloudPATV
 				// this header is allowed to carry — strip anything else a
 				// client tried to send.
 				r.Header.Set("X-Actor-Source", "task_token")
+				next.ServeHTTP(w, r)
+				return
+			}
+
+			// Peer access token: "mpt_" prefix. Issued by a host workspace
+			// when a guest instance redeems a one-time pairing code. Strictly
+			// bound to a single (user_id, workspace_id, role, access_mode)
+			// row in peer_grants. Queried directly against PostgreSQL so
+			// host revocation takes effect immediately with zero cache lag.
+			if strings.HasPrefix(tokenString, auth.PeerTokenPrefix) {
+				if queries == nil {
+					http.Error(w, `{"error":"invalid token"}`, http.StatusUnauthorized)
+					return
+				}
+				hash := auth.HashToken(tokenString)
+				grant, err := queries.GetActivePeerGrantByTokenHash(r.Context(), hash)
+				if err != nil {
+					slog.Warn("auth: invalid or revoked peer token", "path", r.URL.Path, "error", err)
+					http.Error(w, `{"error":"invalid token"}`, http.StatusUnauthorized)
+					return
+				}
+				userID := uuidToString(grant.UserID)
+				if rejectTemporarilyDisabledUser(w, r, userID, "", "peer_token") {
+					return
+				}
+				if grant.AccessMode == "read_only" &&
+					r.Method != http.MethodGet &&
+					r.Method != http.MethodHead &&
+					r.Method != http.MethodOptions {
+					writeError(w, http.StatusForbidden, "peer access is read-only")
+					return
+				}
+				boundWorkspaceID := uuidToString(grant.WorkspaceID)
+				if checkPeerTokenWorkspaceTarget(w, r, queries, boundWorkspaceID) {
+					return
+				}
+				r.Header.Set("X-User-ID", userID)
+				r.Header.Set("X-Workspace-ID", boundWorkspaceID)
+				r.Header.Set("X-Actor-Source", "peer_token")
+				r.Header.Set("X-Peer-Grant-Role", grant.Role)
+
+				go queries.UpdatePeerGrantLastUsed(context.Background(), grant.ID)
+
 				next.ServeHTTP(w, r)
 				return
 			}

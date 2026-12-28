@@ -39,6 +39,12 @@ type PATResolver interface {
 	ResolveToken(ctx context.Context, token string) (userID string, ok bool)
 }
 
+// PeerTokenResolver resolves a P2P peer access token (mpt_) to its bound
+// (userID, workspaceID, role).
+type PeerTokenResolver interface {
+	ResolvePeerToken(ctx context.Context, token string) (userID, workspaceID, role string, ok bool)
+}
+
 // ScopeAuthorizer decides whether a connection (identified by userID +
 // workspaceID) is allowed to subscribe to a given scope. Implementations
 // typically perform a DB lookup on the underlying resource (task / chat
@@ -303,7 +309,8 @@ type Hub struct {
 	memberRemovalPending atomic.Int64
 	memberRemovalDropped atomic.Int64
 
-	authorizer ScopeAuthorizer
+	authorizer   ScopeAuthorizer
+	peerResolver PeerTokenResolver
 
 	// Subscription lifecycle hooks. Both can be nil.
 	onFirstSubscriber SubscriptionCallback
@@ -321,6 +328,37 @@ func NewHub() *Hub {
 		writeMembership: make(chan membershipWriteRequest, maxMembershipBatch),
 		memberRemovals:  make(chan memberRemovalJob, memberRemovalQueueSize),
 	}
+}
+
+// SetPeerTokenResolver wires a PeerTokenResolver for authenticating mpt_
+// tokens on /ws connections. Safe to call before Run.
+func (h *Hub) SetPeerTokenResolver(r PeerTokenResolver) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.peerResolver = r
+}
+
+// Upgrade upgrades an HTTP connection to WebSocket using the hub's origin
+// allowlist and applies inboundReadLimit.
+func Upgrade(w http.ResponseWriter, r *http.Request) (*websocket.Conn, error) {
+	conn, err := upgrader.Upgrade(w, r, nil)
+	if err != nil {
+		return nil, err
+	}
+	conn.SetReadLimit(inboundReadLimit)
+	return conn, nil
+}
+
+// ReadFirstAuthToken reads the first WebSocket frame expecting a JSON auth
+// payload (`{"type":"auth","payload":{"token":"..."}}`).
+func ReadFirstAuthToken(conn *websocket.Conn) (token, errMsg string, closed bool) {
+	return firstMessageAuth(conn)
+}
+
+// AuthenticateLocalToken validates a local JWT or mul_ PAT string and returns
+// the user ID or a JSON error body.
+func AuthenticateLocalToken(tokenStr string, pr PATResolver, ctx context.Context) (string, string) {
+	return authenticateToken(tokenStr, pr, ctx)
 }
 
 // SetAuthorizer wires a ScopeAuthorizer into the hub. Safe to call before Run.
@@ -698,6 +736,31 @@ func (h *Hub) Snapshot() map[string]any {
 	}
 }
 
+// authenticateTokenForWorkspace validates a JWT, PAT, or mpt_ peer token
+// against the target workspaceID.
+func authenticateTokenForWorkspace(tokenStr, workspaceID string, pr PATResolver, peerR PeerTokenResolver, ctx context.Context) (string, string) {
+	if strings.HasPrefix(tokenStr, auth.PeerTokenPrefix) {
+		if peerR == nil {
+			return "", `{"error":"invalid token"}`
+		}
+		uid, boundWS, grantRole, ok := peerR.ResolvePeerToken(ctx, tokenStr)
+		if !ok {
+			return "", `{"error":"invalid token"}`
+		}
+		if boundWS != workspaceID {
+			return "", `{"error":"peer token is bound to a different workspace"}`
+		}
+		if grantRole == "guest" {
+			return "", `{"error":"not a member of this workspace"}`
+		}
+		if auth.IsTemporarilyDisabledUserID(uid) {
+			return "", `{"error":"account disabled"}`
+		}
+		return uid, ""
+	}
+	return authenticateToken(tokenStr, pr, ctx)
+}
+
 // authenticateToken validates a JWT or PAT string and returns the user ID.
 func authenticateToken(tokenStr string, pr PATResolver, ctx context.Context) (string, string) {
 	if strings.HasPrefix(tokenStr, "mul_") {
@@ -855,7 +918,10 @@ func HandleWebSocket(hub *Hub, mc MembershipChecker, pr PATResolver, resolveSlug
 			writeWSAuthErrorAndClose(conn, []byte(errMsg), "workspace_id", workspaceID)
 			return
 		}
-		uid, errMsg := authenticateToken(tokenStr, pr, r.Context())
+		hub.mu.RLock()
+		peerR := hub.peerResolver
+		hub.mu.RUnlock()
+		uid, errMsg := authenticateTokenForWorkspace(tokenStr, workspaceID, pr, peerR, r.Context())
 		if errMsg != "" {
 			writeWSAuthErrorAndClose(conn, []byte(errMsg), "workspace_id", workspaceID)
 			return
