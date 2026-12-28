@@ -3,6 +3,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { toast } from "sonner";
 import { setApiInstance } from "@multica/core/api";
 import type { ApiClient } from "@multica/core/api/client";
 import type { PeerMount, Workspace } from "@multica/core/types";
@@ -127,6 +128,27 @@ describe("PeerMountsDialog", () => {
     await waitFor(() => expect(disconnectPeerMount).toHaveBeenCalledWith("mount-1"));
     await waitFor(() => expect(navigation.push).toHaveBeenCalledWith("/local/issues"));
     expect(onOpenChange).toHaveBeenCalledWith(false);
+    qc.clear();
+  });
+
+  it("still surfaces error toast if dialog unmounts before allow_agent_read settles", async () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    let rejectUpdate!: (err: Error) => void;
+    const listPeerMounts = vi.fn().mockResolvedValue([mount]);
+    const updatePeerMount = vi.fn().mockImplementation(
+      () => new Promise((_, reject) => { rejectUpdate = reject; }),
+    );
+    setApiInstance({ listPeerMounts, updatePeerMount } as unknown as ApiClient);
+    const user = userEvent.setup();
+    const view = renderDialog(qc);
+
+    await user.click(screen.getByRole("tab", { name: "Connected Labs" }));
+    await screen.findByText("Remote Lab");
+    await user.click(screen.getByRole("switch", { name: "Allow local Agent reads" }));
+    view.unmount();
+
+    rejectUpdate(new Error("boom"));
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith("boom"));
     qc.clear();
   });
 });

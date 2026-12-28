@@ -4,6 +4,8 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 )
@@ -144,6 +146,54 @@ func TestLoadSecretBoxPriorityAndDerivation(t *testing.T) {
 	}
 	if _, err := boxExplicit.Open(sealed); err == nil {
 		t.Fatal("explicit key must not decrypt ciphertext sealed by derived VCS key")
+	}
+
+	// Malformed MULTICA_PEER_SECRET_KEY must fail fast instead of silently
+	// falling back to MULTICA_VCS_SECRET_KEY.
+	t.Setenv(peerSecretKeyEnv, "not-valid-base64-key")
+	if _, _, err := LoadSecretBox(); err == nil {
+		t.Fatal("expected LoadSecretBox to fail fast when MULTICA_PEER_SECRET_KEY is malformed")
+	}
+}
+
+func TestUnrewriteJSONBodyAndPreservesMarkdown(t *testing.T) {
+	input := `{"description":"> Quote & see ![img](/api/peer/mounts/m-1/assets/api/attachments/att-1/download) and ![av](/api/peer/mounts/m-1/assets/api/avatars/s1/k.png) and other /api/peer/mounts/m-2/assets/api/attachments/att-2/download"}`
+	out := unrewriteJSONBody([]byte(input), "m-1")
+	if strings.Contains(string(out), `\u003e`) || strings.Contains(string(out), `\u0026`) {
+		t.Fatalf("unrewriteJSONBody unexpectedly HTML-escaped markdown: %s", out)
+	}
+	var got map[string]string
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatalf("Unmarshal unrewritten JSON: %v", err)
+	}
+	want := "> Quote & see ![img](/api/attachments/att-1/download) and ![av](/api/avatars/s1/k.png) and other /api/peer/mounts/m-2/assets/api/attachments/att-2/download"
+	if got["description"] != want {
+		t.Fatalf("description = %q, want %q", got["description"], want)
+	}
+}
+
+func TestCrossHostRedirectToLoopbackBlocked(t *testing.T) {
+	loopbackTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("internal-secret"))
+	}))
+	defer loopbackTarget.Close()
+
+	// Simulate a cross-host redirect by hitting a distinct loopback host:port
+	// (different Host triggers cross-host redirect check -> loopback blocked).
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, loopbackTarget.URL+"/health/realtime", http.StatusFound)
+	}))
+	defer redirector.Close()
+
+	client := NewHTTPClient(0, true)
+	resp, err := client.Get(redirector.URL + "/asset")
+	if err == nil {
+		resp.Body.Close()
+		t.Fatal("expected cross-host redirect to loopback to be blocked")
+	}
+	if !strings.Contains(err.Error(), "loopback") {
+		t.Fatalf("unexpected redirect error: %v", err)
 	}
 }
 

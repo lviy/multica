@@ -55,7 +55,7 @@ export function PeerMountsDialog({
   const update = useUpdatePeerMount();
   const disconnect = useDisconnectPeerMount();
   const mounts = mountsQuery.data ?? [];
-  const busy = connect.isPending || disconnect.isPending;
+  const busy = connect.isPending || update.isPending || disconnect.isPending;
 
   const connectMount = async () => {
     if (!pairingCode.trim()) return;
@@ -77,14 +77,11 @@ export function PeerMountsDialog({
   };
 
   const updateAgentRead = (mount: PeerMount, checked: boolean) => {
-    update.mutate(
-      { mountId: mount.id, allow_agent_read: checked },
-      {
-        onError: (error) => {
-          toast.error(error instanceof Error ? error.message : t(($) => $.rail.peer.update_failed));
-        },
-      },
-    );
+    void update
+      .mutateAsync({ mountId: mount.id, allow_agent_read: checked })
+      .catch((error) => {
+        toast.error(error instanceof Error ? error.message : t(($) => $.rail.peer.update_failed));
+      });
   };
 
   const disconnectMount = async (mount: PeerMount) => {

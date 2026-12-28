@@ -56,6 +56,21 @@ SELECT * FROM peer_grants
 WHERE token_hash = $1
   AND revoked_at IS NULL;
 
+-- name: IsPeerGrantActive :one
+SELECT EXISTS (
+    SELECT 1 FROM peer_grants
+    WHERE id = $1
+      AND revoked_at IS NULL
+);
+
+-- name: DeletePeerInvitesByWorkspace :exec
+DELETE FROM peer_invites
+WHERE workspace_id = $1;
+
+-- name: DeletePeerGrantsByWorkspace :exec
+DELETE FROM peer_grants
+WHERE workspace_id = $1;
+
 -- name: UpdatePeerGrantLastUsed :exec
 UPDATE peer_grants
 SET last_used_at = now()

@@ -169,11 +169,11 @@ export function PeerSharingSection({ workspaceId }: { workspaceId: string }) {
                       disabled={revokeInvite.isPending}
                       label={t(($) => $.members.peer.revoke_invite_for, { email: invite.invitee_email })}
                       onClick={() => {
-                        revokeInvite.mutate(invite.id, {
-                          onError: (error) => {
+                        void revokeInvite
+                          .mutateAsync(invite.id)
+                          .catch((error) => {
                             toast.error(error instanceof Error ? error.message : t(($) => $.members.peer.revoke_failed));
-                          },
-                        });
+                          });
                       }}
                     >
                       <X className="size-4 text-muted-foreground" />
@@ -214,11 +214,11 @@ export function PeerSharingSection({ workspaceId }: { workspaceId: string }) {
                   size="sm"
                   disabled={revokeGrant.isPending}
                   onClick={() => {
-                    revokeGrant.mutate(grant.id, {
-                      onError: (error) => {
+                    void revokeGrant
+                      .mutateAsync(grant.id)
+                      .catch((error) => {
                         toast.error(error instanceof Error ? error.message : t(($) => $.members.peer.revoke_failed));
-                      },
-                    });
+                      });
                   }}
                 >
                   <X />

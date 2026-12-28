@@ -9,13 +9,13 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5"
 	"github.com/multica-ai/multica/server/internal/peer"
+	"github.com/multica-ai/multica/server/internal/util"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 )
 
 // PeerContextWorkspaceResponse is the read-only peer lab summary returned by
 // GET /api/peer/context/workspaces for agents (mat_) and human sessions.
 type PeerContextWorkspaceResponse struct {
-	MountID     string  `json:"mount_id"`
 	Slug        string  `json:"slug"`
 	Name        string  `json:"name"`
 	Description *string `json:"description"`
@@ -23,9 +23,43 @@ type PeerContextWorkspaceResponse struct {
 	Role        string  `json:"role"`
 }
 
+// authorizePeerContextActor enforces ownership of user-private peer mounts:
+// human credentials are allowed; task tokens must pass requestRepresentsUser
+// (live task originated by the same user on a runtime they still own); peer
+// tokens and cloud PATs are always rejected.
+func (h *Handler) authorizePeerContextActor(w http.ResponseWriter, r *http.Request) (string, bool) {
+	userID, ok := requireUserID(w, r)
+	if !ok {
+		return "", false
+	}
+	switch r.Header.Get("X-Actor-Source") {
+	case "":
+		return userID, true
+	case "task_token":
+		wsUUID, err := util.ParseUUID(r.Header.Get("X-Workspace-ID"))
+		if err != nil {
+			writeError(w, http.StatusForbidden, "task token is not authorized to access peer workspaces")
+			return "", false
+		}
+		allowed, err := h.requestRepresentsUser(r, userID, wsUUID)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to verify task authorization")
+			return "", false
+		}
+		if !allowed {
+			writeError(w, http.StatusForbidden, "task token is not authorized to access peer workspaces")
+			return "", false
+		}
+		return userID, true
+	default:
+		writeError(w, http.StatusForbidden, "credential type cannot access peer context")
+		return "", false
+	}
+}
+
 // ListPeerContextWorkspaces — GET /api/peer/context/workspaces
 func (h *Handler) ListPeerContextWorkspaces(w http.ResponseWriter, r *http.Request) {
-	userID, ok := requireUserID(w, r)
+	userID, ok := h.authorizePeerContextActor(w, r)
 	if !ok {
 		return
 	}
@@ -37,7 +71,6 @@ func (h *Handler) ListPeerContextWorkspaces(w http.ResponseWriter, r *http.Reque
 	out := make([]PeerContextWorkspaceResponse, 0, len(rows))
 	for _, m := range rows {
 		out = append(out, PeerContextWorkspaceResponse{
-			MountID:     uuidToString(m.ID),
 			Slug:        m.LocalSlug,
 			Name:        m.RemoteWorkspaceName,
 			Description: textToPtr(m.RemoteDescription),
@@ -49,7 +82,7 @@ func (h *Handler) ListPeerContextWorkspaces(w http.ResponseWriter, r *http.Reque
 }
 
 func (h *Handler) resolveAgentReadablePeerTarget(w http.ResponseWriter, r *http.Request, rewriteWorkspaceObj bool) (peer.ProxyTarget, bool) {
-	userID, ok := requireUserID(w, r)
+	userID, ok := h.authorizePeerContextActor(w, r)
 	if !ok {
 		return peer.ProxyTarget{}, false
 	}

@@ -20,6 +20,7 @@ import (
 	"github.com/multica-ai/multica/server/internal/issuestatus"
 	"github.com/multica-ai/multica/server/internal/logger"
 	obsmetrics "github.com/multica-ai/multica/server/internal/metrics"
+	"github.com/multica-ai/multica/server/internal/middleware"
 	"github.com/multica-ai/multica/server/internal/projectaccess"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 	"github.com/multica-ai/multica/server/pkg/protocol"
@@ -229,7 +230,7 @@ func (h *Handler) ListWorkspaces(w http.ResponseWriter, r *http.Request) {
 			Context: ws.Context, Repos: ws.Repos, IssuePrefix: ws.IssuePrefix,
 			IssueCounter: ws.IssueCounter, AvatarUrl: ws.AvatarUrl,
 			AttributionFailClosed: ws.AttributionFailClosed,
-		}, ws.Role)
+		}, middleware.CapPeerMemberRole(r, ws.Role))
 		if ws.PinnedAt.Valid {
 			pinnedAt := timestampToString(ws.PinnedAt)
 			item.PinnedAt = &pinnedAt
@@ -366,6 +367,17 @@ func (h *Handler) CreateWorkspace(w http.ResponseWriter, r *http.Request) {
 	}
 	if isReservedSlug(req.Slug) {
 		writeError(w, http.StatusBadRequest, "slug is reserved")
+		return
+	}
+	if _, err := h.Queries.GetPeerWorkspaceMountByUserAndLocalSlug(r.Context(), db.GetPeerWorkspaceMountByUserAndLocalSlugParams{
+		UserID:    parseUUID(userID),
+		LocalSlug: req.Slug,
+	}); err == nil {
+		writeError(w, http.StatusConflict, "workspace slug conflicts with a connected peer lab")
+		return
+	} else if !errors.Is(err, pgx.ErrNoRows) {
+		slog.Warn("create workspace: peer slug lookup failed", append(logger.RequestAttrs(r), "error", err)...)
+		writeError(w, http.StatusInternalServerError, "failed to create workspace")
 		return
 	}
 
@@ -1516,6 +1528,14 @@ func (h *Handler) DeleteWorkspace(w http.ResponseWriter, r *http.Request) {
 				_, err := tx.Exec(ctx, `DELETE FROM cloud_agent_connection WHERE provider='qoder_cloud' AND workspace_id=$1`, requester.WorkspaceID)
 				return err
 			},
+		},
+		{
+			name: "delete peer grants",
+			run:  func() error { return qtx.DeletePeerGrantsByWorkspace(ctx, requester.WorkspaceID) },
+		},
+		{
+			name: "delete peer invites",
+			run:  func() error { return qtx.DeletePeerInvitesByWorkspace(ctx, requester.WorkspaceID) },
 		},
 		{
 			name: "delete leaf data",

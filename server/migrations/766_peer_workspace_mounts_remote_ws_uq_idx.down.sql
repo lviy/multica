@@ -1,0 +1,1 @@
+DROP INDEX CONCURRENTLY IF EXISTS uq_peer_workspace_mounts_user_remote_ws;

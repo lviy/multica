@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/netip"
 	"net/url"
+	"os"
 	"strings"
 
 	"github.com/multica-ai/multica/server/internal/util/secretbox"
@@ -219,9 +220,16 @@ func deriveSecretBoxFromVCSKey(vcsKey []byte) (*secretbox.Box, error) {
 
 // LoadSecretBox constructs the peer mount encryption box using
 // MULTICA_PEER_SECRET_KEY first, falling back to a SHA-256 domain-separated
-// derivation from MULTICA_VCS_SECRET_KEY.
+// derivation from MULTICA_VCS_SECRET_KEY only when MULTICA_PEER_SECRET_KEY is
+// unset. If MULTICA_PEER_SECRET_KEY is explicitly set to an invalid value,
+// LoadSecretBox fails fast instead of silently switching keys (which would make
+// existing encrypted peer tokens unreadable once the typo is fixed).
 func LoadSecretBox() (*secretbox.Box, string, error) {
-	if key, err := secretbox.LoadKey(peerSecretKeyEnv); err == nil {
+	if strings.TrimSpace(os.Getenv(peerSecretKeyEnv)) != "" {
+		key, err := secretbox.LoadKey(peerSecretKeyEnv)
+		if err != nil {
+			return nil, "", fmt.Errorf("invalid %s: %w", peerSecretKeyEnv, err)
+		}
 		box, boxErr := secretbox.New(key)
 		if boxErr != nil {
 			return nil, "", boxErr

@@ -54,6 +54,77 @@ func RewriteAssetURLsInString(s, mountID, remoteOrigin string) string {
 	return out
 }
 
+// unrewriteAssetURLsInString reverses RewriteAssetURLsInString for a specific
+// guest mount so proxied JSON write payloads restore canonical host-relative
+// /api/attachments/ and /api/avatars/ URLs before persisting to the host DB.
+func unrewriteAssetURLsInString(s, mountID string) string {
+	if s == "" || mountID == "" {
+		return s
+	}
+	assetPrefix := "/api/peer/mounts/" + mountID + "/assets"
+	if !strings.Contains(s, assetPrefix+"/api/") {
+		return s
+	}
+	out := strings.ReplaceAll(s, assetPrefix+"/api/attachments/", "/api/attachments/")
+	out = strings.ReplaceAll(out, assetPrefix+"/api/avatars/", "/api/avatars/")
+	return out
+}
+
+// unrewriteJSONBody walks a JSON request payload and restores any rewritten
+// asset proxy URLs belonging to mountID back to canonical host-relative paths.
+// Returns the original bytes untouched when no matching prefix is present or
+// when body is not valid JSON.
+func unrewriteJSONBody(body []byte, mountID string) []byte {
+	if mountID == "" {
+		return body
+	}
+	needle := []byte("/api/peer/mounts/" + mountID + "/assets/api/")
+	if !bytes.Contains(body, needle) {
+		return body
+	}
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.UseNumber()
+	var parsed any
+	if err := dec.Decode(&parsed); err != nil {
+		return body
+	}
+	parsed = unrewriteValue(parsed, mountID)
+	encoded, err := marshalJSONNoEscape(parsed)
+	if err != nil {
+		return body
+	}
+	return encoded
+}
+
+func unrewriteValue(v any, mountID string) any {
+	switch x := v.(type) {
+	case string:
+		return unrewriteAssetURLsInString(x, mountID)
+	case []any:
+		for i, item := range x {
+			x[i] = unrewriteValue(item, mountID)
+		}
+		return x
+	case map[string]any:
+		for k, val := range x {
+			x[k] = unrewriteValue(val, mountID)
+		}
+		return x
+	default:
+		return v
+	}
+}
+
+func marshalJSONNoEscape(v any) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
+}
+
 // workspaceOverlay contains guest-side peer metadata to overlay onto a proxied
 // GET /api/workspaces/{remoteId} JSON object so local_slug and peer flags stay
 // consistent with GET /api/workspaces.
@@ -106,7 +177,7 @@ func rewriteJSONBody(body []byte, mountID, remoteOrigin string, overlay *workspa
 		}
 	}
 
-	encoded, err := json.Marshal(parsed)
+	encoded, err := marshalJSONNoEscape(parsed)
 	if err != nil {
 		return body
 	}

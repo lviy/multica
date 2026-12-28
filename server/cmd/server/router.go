@@ -1907,6 +1907,7 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 	// /v1 prevents the Public API from accepting session cookies.
 	r.Group(func(r chi.Router) {
 		r.Use(middleware.Auth(queries, patCache, cloudPATVerifier, cfSigner))
+		r.Use(middleware.RejectPeerToken)
 		r.Route(pluginBridgePrefix, func(r chi.Router) {
 			registerPluginActionRoutes(r, h)
 			// ui / manual only. `event` is dispatched by the host off the event
@@ -1927,57 +1928,64 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 		// than trusted from the client, and membership is then checked
 		// against it. Sits in the user-scoped group for that reason: there is
 		// no workspace in the path to gate on.
-		// --- User-scoped routes (no workspace context required) ---
-		r.Get("/api/theme-store/themes", h.ListStoreThemes)
-		r.Get("/api/theme-store/themes/{themeId}/package", h.GetStoreThemePackage)
-		r.Get("/api/theme-store/themes/{themeId}/screenshots/{mode}", h.GetStoreThemeScreenshot)
-		r.Get("/api/me", h.GetMe)
-		r.Patch("/api/me", h.UpdateMe)
-		r.Patch("/api/me/onboarding", h.PatchOnboarding)
-		r.Post("/api/me/onboarding/complete", h.CompleteOnboarding)
-		r.Post("/api/me/onboarding/cloud-waitlist", h.JoinCloudWaitlist)
-		r.Post("/api/me/whats-new/seen", h.MarkWhatsNewSeen)
-		r.With(handler.RequireHumanActor).Post("/api/me/star-prompt/claim", h.ClaimStarPromptShowing)
-		r.With(handler.RequireHumanActor).Post("/api/me/star-prompt/starred", h.MarkStarPromptStarred)
-		// Credential minting is human-only (MUL-8154): an agent task token
-		// (mat_) or cloud-node PAT (mcn_) authenticates as its owner, so
-		// without this guard a prompt-injected agent could trade its scoped,
-		// short-lived credential for a 30-day session JWT.
-		r.With(handler.RequireHumanActor).Post("/api/cli-token", h.IssueCliToken)
-		// Sliding session renewal for clients that hold the session as a
-		// string (Desktop, mobile). Browsers get theirs re-issued inline by
-		// middleware.Auth and never call this (MUL-7436).
-		r.Post("/api/auth/refresh", h.RefreshSession)
-		r.With(h.PeerProxyMiddleware).Post("/api/upload-file", h.UploadFile)
-		r.Post("/api/feedback", h.CreateFeedback)
-		r.With(handler.RequireHumanActor).Post("/api/client-usage", h.UpsertClientUsage)
+		// --- User-scoped routes (no workspace context required; peer tokens forbidden) ---
+		r.Group(func(r chi.Router) {
+			r.Use(middleware.RejectPeerToken)
 
-		// Guest-side P2P mount management (human actors only) and same-origin
-		// authenticated asset proxy for remote attachments & avatars.
-		r.Route("/api/peer/mounts", func(r chi.Router) {
-			r.With(handler.RequireHumanActor).Get("/", h.ListPeerMounts)
-			r.With(handler.RequireHumanActor).Post("/connect", h.ConnectPeerMount)
-			r.With(handler.RequireHumanActor).Patch("/{mountId}", h.UpdatePeerMount)
-			r.With(handler.RequireHumanActor).Delete("/{mountId}", h.DeletePeerMount)
-			r.Get("/{mountId}/assets/*", h.ProxyPeerAsset)
-		})
+			r.Get("/api/theme-store/themes", h.ListStoreThemes)
+			r.Get("/api/theme-store/themes/{themeId}/package", h.GetStoreThemePackage)
+			r.Get("/api/theme-store/themes/{themeId}/screenshots/{mode}", h.GetStoreThemeScreenshot)
+			r.Get("/api/me", h.GetMe)
+			r.Patch("/api/me", h.UpdateMe)
+			r.Patch("/api/me/onboarding", h.PatchOnboarding)
+			r.Post("/api/me/onboarding/complete", h.CompleteOnboarding)
+			r.Post("/api/me/onboarding/cloud-waitlist", h.JoinCloudWaitlist)
+			r.Post("/api/me/whats-new/seen", h.MarkWhatsNewSeen)
+			r.With(handler.RequireHumanActor).Post("/api/me/star-prompt/claim", h.ClaimStarPromptShowing)
+			r.With(handler.RequireHumanActor).Post("/api/me/star-prompt/starred", h.MarkStarPromptStarred)
+			// Credential minting is human-only (MUL-8154): an agent task token
+			// (mat_) or cloud-node PAT (mcn_) authenticates as its owner, so
+			// without this guard a prompt-injected agent could trade its scoped,
+			// short-lived credential for a 30-day session JWT.
+			r.With(handler.RequireHumanActor).Post("/api/cli-token", h.IssueCliToken)
+			// Sliding session renewal for clients that hold the session as a
+			// string (Desktop, mobile). Browsers get theirs re-issued inline by
+			// middleware.Auth and never call this (MUL-7436).
+			r.Post("/api/auth/refresh", h.RefreshSession)
+			r.Post("/api/feedback", h.CreateFeedback)
+			r.With(handler.RequireHumanActor).Post("/api/client-usage", h.UpsertClientUsage)
 
-		// Agent read-only peer context gateway (strictly GET-only; allows mat_).
-		r.Route("/api/peer/context", func(r chi.Router) {
-			r.Get("/workspaces", h.ListPeerContextWorkspaces)
-			r.Route("/{slug}", func(r chi.Router) {
-				r.Get("/workspace", h.GetPeerContextWorkspace)
-				r.Get("/issues", h.ListPeerContextIssues)
-				r.Get("/issues/search", h.SearchPeerContextIssues)
-				r.Get("/issues/{issueId}", h.GetPeerContextIssue)
-				r.Get("/issues/{issueId}/comments", h.ListPeerContextIssueComments)
-				r.Get("/projects", h.ListPeerContextProjects)
-				r.Get("/projects/{projectId}", h.GetPeerContextProject)
-				r.Get("/docs", h.ListPeerContextDocs)
-				r.Get("/docs/search", h.SearchPeerContextDocs)
-				r.Get("/docs/{docId}", h.GetPeerContextDoc)
+			// Guest-side P2P mount management and same-origin authenticated
+			// asset proxy for remote attachments & avatars (strictly human-only).
+			r.Route("/api/peer/mounts", func(r chi.Router) {
+				r.Use(handler.RequireHumanActor)
+				r.Get("/", h.ListPeerMounts)
+				r.Post("/connect", h.ConnectPeerMount)
+				r.Patch("/{mountId}", h.UpdatePeerMount)
+				r.Delete("/{mountId}", h.DeletePeerMount)
+				r.Get("/{mountId}/assets/*", h.ProxyPeerAsset)
+			})
+
+			// Agent read-only peer context gateway (strictly GET-only; allows mat_
+			// after requestRepresentsUser check, rejects peer_token/cloud_pat).
+			r.Route("/api/peer/context", func(r chi.Router) {
+				r.Get("/workspaces", h.ListPeerContextWorkspaces)
+				r.Route("/{slug}", func(r chi.Router) {
+					r.Get("/workspace", h.GetPeerContextWorkspace)
+					r.Get("/issues", h.ListPeerContextIssues)
+					r.Get("/issues/search", h.SearchPeerContextIssues)
+					r.Get("/issues/{issueId}", h.GetPeerContextIssue)
+					r.Get("/issues/{issueId}/comments", h.ListPeerContextIssueComments)
+					r.Get("/projects", h.ListPeerContextProjects)
+					r.Get("/projects/{projectId}", h.GetPeerContextProject)
+					r.Get("/docs", h.ListPeerContextDocs)
+					r.Get("/docs/search", h.SearchPeerContextDocs)
+					r.Get("/docs/{docId}", h.GetPeerContextDoc)
+				})
 			})
 		})
+
+		r.With(h.PeerProxyMiddleware).Post("/api/upload-file", h.UploadFile)
 
 		// Note (MUL-4309): the generic OpenAI-compatible passthrough endpoints
 		// (POST /api/llm/v1/chat/completions[/stream]) were intentionally
@@ -2009,7 +2017,7 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 
 		r.Route("/api/workspaces", func(r chi.Router) {
 			r.Get("/", h.ListWorkspaces)
-			r.Post("/", h.CreateWorkspace)
+			r.With(middleware.RejectPeerToken).Post("/", h.CreateWorkspace)
 			r.Route("/{id}", func(r chi.Router) {
 				// Host-side P2P sharing management is strictly local (never
 				// proxied to a peer) and human-only.
@@ -2244,125 +2252,102 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 			})
 		})
 
-		// Lark binding-token redemption. NOT workspace-scoped because
-		// the redeemer hits this BEFORE they have any workspace
-		// context — the redemption itself is what mints their
-		// lark_user_binding row. Identity comes from the session;
-		// the token only proves "this open_id requested binding," and
-		// is combined with the logged-in user to create the mapping.
-		r.Post("/api/lark/binding/redeem", h.RedeemLarkBindingToken)
-		// Slack binding-token redemption. Same rationale as Lark: NOT
-		// workspace-scoped because the redeemer hits this before they have any
-		// workspace context — the redemption itself mints their binding row. The
-		// logged-in user (from the session) is bound to the Slack id the token
-		// carries.
-		r.Post("/api/slack/binding/redeem", h.RedeemSlackBindingToken)
-		// DingTalk binding redemption is user-scoped for the same reason as
-		// Slack: the token is redeemed before workspace context is selected.
-		r.Post("/api/dingtalk/binding/redeem", h.RedeemDingTalkBindingToken)
-		// WeCom smart-bot binding-token redemption. Same rationale as
-		// Lark/Slack: the session is the source of truth for the redeemer's
-		// Multica identity; the token only carries the WeCom userid to bind.
-		r.Post("/api/wecom/binding/redeem", h.RedeemWecomBindingToken)
-		// Telegram binding-token redemption. Same rationale: not
-		// workspace-scoped, identity from the session, token proves only
-		// "this Telegram user id requested binding".
-		r.Post("/api/telegram/binding/redeem", h.RedeemTelegramBindingToken)
+		// Account-level binding redemptions, Composio, invitations, PATs, and
+		// billing are strictly forbidden for workspace-bound mpt_ peer tokens.
+		r.Group(func(r chi.Router) {
+			r.Use(middleware.RejectPeerToken)
 
-		// Composio integration (MUL-3720). User-scoped (no workspace context):
-		// a connection belongs to a user. These four require a logged-in
-		// session; the OAuth callback is the outlier and lives outside the Auth
-		// group (registered above with the other public OAuth/webhook routes —
-		// see MUL-3843). All return 503 when COMPOSIO_API_KEY is unset.
-		r.Route("/api/integrations/composio", func(r chi.Router) {
-			r.Post("/connect/init", h.ComposioConnectInit)
-			r.Get("/toolkits", h.ListComposioToolkits)
-			r.Get("/connections", h.ListComposioConnections)
-			r.Delete("/connections/{id}", h.DeleteComposioConnection)
-			r.Get("/connections/{id}/impact", h.GetComposioConnectionImpact)
-		})
+			// Lark binding-token redemption. NOT workspace-scoped because
+			// the redeemer hits this BEFORE they have any workspace
+			// context — the redemption itself is what mints their
+			// lark_user_binding row. Identity comes from the session;
+			// the token only proves "this open_id requested binding," and
+			// is combined with the logged-in user to create the mapping.
+			r.Post("/api/lark/binding/redeem", h.RedeemLarkBindingToken)
+			// Slack binding-token redemption. Same rationale as Lark: NOT
+			// workspace-scoped because the redeemer hits this before they have any
+			// workspace context — the redemption itself mints their binding row. The
+			// logged-in user (from the session) is bound to the Slack id the token
+			// carries.
+			r.Post("/api/slack/binding/redeem", h.RedeemSlackBindingToken)
+			// DingTalk binding redemption is user-scoped for the same reason as
+			// Slack: the token is redeemed before workspace context is selected.
+			r.Post("/api/dingtalk/binding/redeem", h.RedeemDingTalkBindingToken)
+			// WeCom smart-bot binding-token redemption. Same rationale as
+			// Lark/Slack: the session is the source of truth for the redeemer's
+			// Multica identity; the token only carries the WeCom userid to bind.
+			r.Post("/api/wecom/binding/redeem", h.RedeemWecomBindingToken)
+			// Telegram binding-token redemption. Same rationale: not
+			// workspace-scoped, identity from the session, token proves only
+			// "this Telegram user id requested binding".
+			r.Post("/api/telegram/binding/redeem", h.RedeemTelegramBindingToken)
 
-		// User-scoped invitation routes (no workspace context required)
-		r.Get("/api/invitations", h.ListMyInvitations)
-		r.Get("/api/invitations/{id}", h.GetMyInvitation)
-		r.Post("/api/invitations/{id}/accept", h.AcceptInvitation)
-		r.Post("/api/invitations/{id}/decline", h.DeclineInvitation)
-		r.Post("/api/share-links/join", h.JoinByShareLink)
-
-		// PAT management is human-only (MUL-8154): a machine credential must
-		// not mint a non-expiring PAT, enumerate the owner's PATs, or revoke
-		// them. /current/renew already accepts only mul_ PATs, which are human
-		// credentials, so the group-wide guard does not change its behavior.
-		r.Route("/api/tokens", func(r chi.Router) {
-			r.Use(handler.RequireHumanActor)
-			r.Get("/", h.ListPersonalAccessTokens)
-			r.Post("/", h.CreatePersonalAccessToken)
-			r.Post("/current/renew", h.RenewCurrentPersonalAccessToken)
-			r.Delete("/{id}", h.RevokePersonalAccessToken)
-		})
-
-		// Cloud Billing proxy. Same upstream service / port as
-		// cloud-runtime — multica-cloud's Fleet and Billing share
-		// :8080 and the same chi router. All routes here forward
-		// to /api/v1/billing/* with X-User-ID stamped from the
-		// authenticated context.
-		//
-		// User-scoped (account-level), NOT workspace-scoped — sits
-		// outside the RequireWorkspaceMember group so a user can
-		// inspect their balance, top up, and open the Billing Portal
-		// without an active workspace selected. The upstream owner
-		// model is single-user; X-Workspace-ID would be ignored even
-		// if we sent it. The Stripe webhook is the public outlier
-		// and lives outside the entire Auth group (see above).
-		//
-		// IMPORTANT — task-token actors are blocked here. The Auth
-		// middleware happily turns an mat_ task token into a normal
-		// X-User-ID stamp (so agents can comment, claim issues, etc.
-		// as their owner), but billing is account-level and a running
-		// agent reading its owner's balance / opening a checkout
-		// session is the kind of lateral-movement we're explicitly
-		// trying to prevent. handler.RequireHumanActor checks the
-		// authoritative server-set X-Actor-Source header and 403s
-		// any task-token request. See actor_guards.go for the full
-		// rationale.
-		r.Route("/api/cloud-billing", func(r chi.Router) {
-			r.Use(handler.RequireHumanActor)
-
-			r.Get("/balance", h.GetCloudBillingBalance)
-			r.Get("/transactions", h.ListCloudBillingTransactions)
-			r.Get("/batches", h.ListCloudBillingBatches)
-			r.Get("/topups", h.ListCloudBillingTopups)
-			r.Get("/price-tiers", h.ListCloudBillingPriceTiers)
-			r.Post("/checkout-sessions", h.CreateCloudBillingCheckoutSession)
-			r.Get("/checkout-sessions/{sessionId}", h.GetCloudBillingCheckoutSession)
-			r.Post("/portal-sessions", h.CreateCloudBillingPortalSession)
-		})
-
-		// Workspace subscriptions use the same cloud transport and Stripe
-		// webhook as the existing owner-credit billing surface, but every request
-		// is workspace-scoped. Summary and prices are member-readable. Local role
-		// checks cheaply reject unauthorized writes; Cloud remains the final
-		// authority and validates every mutation before external writes. Handlers
-		// also enforce billing_workspace_subscriptions so a route refactor cannot
-		// accidentally bypass the rollout flag.
-		r.Route("/api/cloud-subscriptions", func(r chi.Router) {
-			r.Use(handler.RequireHumanActor)
-			r.Group(func(r chi.Router) {
-				r.Use(middleware.RequireWorkspaceMember(queries))
-				r.Get("/summary", h.GetCloudWorkspaceSubscriptionSummary)
-				r.Get("/prices", h.GetCloudWorkspaceSubscriptionPrices)
+			// Composio integration (MUL-3720). User-scoped (no workspace context):
+			// a connection belongs to a user. These four require a logged-in
+			// session; the OAuth callback is the outlier and lives outside the Auth
+			// group (registered above with the other public OAuth/webhook routes —
+			// see MUL-3843). All return 503 when COMPOSIO_API_KEY is unset.
+			r.Route("/api/integrations/composio", func(r chi.Router) {
+				r.Post("/connect/init", h.ComposioConnectInit)
+				r.Get("/toolkits", h.ListComposioToolkits)
+				r.Get("/connections", h.ListComposioConnections)
+				r.Delete("/connections/{id}", h.DeleteComposioConnection)
+				r.Get("/connections/{id}/impact", h.GetComposioConnectionImpact)
 			})
-			r.Group(func(r chi.Router) {
-				r.Use(middleware.RequireWorkspaceRole(queries, "owner", "admin"))
-				r.Post("/checkout-sessions", h.CreateCloudWorkspaceSubscriptionCheckout)
-				r.Post("/seats/purchase-preview", h.PreviewCloudWorkspaceSubscriptionSeatPurchase)
-				r.Post("/seats/purchases", h.PurchaseCloudWorkspaceSubscriptionSeats)
-				r.Post("/seats/reconcile", h.ReconcileCloudWorkspaceSubscriptionSeats)
-				r.Post("/plan-changes/preview", h.PreviewCloudWorkspaceSubscriptionPlanChange)
-				r.Post("/plan-changes", h.ChangeCloudWorkspaceSubscriptionPlan)
-				r.Post("/portal-sessions", h.CreateCloudWorkspaceSubscriptionPortal)
-				r.Post("/autopilot-addon/checkout-sessions", h.CreateCloudWorkspaceAutopilotAddonCheckout)
-				r.Get("/autopilot-addon/checkout-sessions/{sessionId}", h.GetCloudWorkspaceAutopilotAddonCheckout)
+
+			// User-scoped invitation routes (no workspace context required)
+			r.Get("/api/invitations", h.ListMyInvitations)
+			r.Get("/api/invitations/{id}", h.GetMyInvitation)
+			r.Post("/api/invitations/{id}/accept", h.AcceptInvitation)
+			r.Post("/api/invitations/{id}/decline", h.DeclineInvitation)
+			r.Post("/api/share-links/join", h.JoinByShareLink)
+
+			// PAT management is human-only (MUL-8154): a machine credential must
+			// not mint a non-expiring PAT, enumerate the owner's PATs, or revoke
+			// them. /current/renew already accepts only mul_ PATs, which are human
+			// credentials, so the group-wide guard does not change its behavior.
+			r.Route("/api/tokens", func(r chi.Router) {
+				r.Use(handler.RequireHumanActor)
+				r.Get("/", h.ListPersonalAccessTokens)
+				r.Post("/", h.CreatePersonalAccessToken)
+				r.Post("/current/renew", h.RenewCurrentPersonalAccessToken)
+				r.Delete("/{id}", h.RevokePersonalAccessToken)
+			})
+
+			// Cloud Billing proxy.
+			r.Route("/api/cloud-billing", func(r chi.Router) {
+				r.Use(handler.RequireHumanActor)
+
+				r.Get("/balance", h.GetCloudBillingBalance)
+				r.Get("/transactions", h.ListCloudBillingTransactions)
+				r.Get("/batches", h.ListCloudBillingBatches)
+				r.Get("/topups", h.ListCloudBillingTopups)
+				r.Get("/price-tiers", h.ListCloudBillingPriceTiers)
+				r.Post("/checkout-sessions", h.CreateCloudBillingCheckoutSession)
+				r.Get("/checkout-sessions/{sessionId}", h.GetCloudBillingCheckoutSession)
+				r.Post("/portal-sessions", h.CreateCloudBillingPortalSession)
+			})
+
+			// Workspace subscriptions.
+			r.Route("/api/cloud-subscriptions", func(r chi.Router) {
+				r.Use(handler.RequireHumanActor)
+				r.Group(func(r chi.Router) {
+					r.Use(middleware.RequireWorkspaceMember(queries))
+					r.Get("/summary", h.GetCloudWorkspaceSubscriptionSummary)
+					r.Get("/prices", h.GetCloudWorkspaceSubscriptionPrices)
+				})
+				r.Group(func(r chi.Router) {
+					r.Use(middleware.RequireWorkspaceRole(queries, "owner", "admin"))
+					r.Post("/checkout-sessions", h.CreateCloudWorkspaceSubscriptionCheckout)
+					r.Post("/seats/purchase-preview", h.PreviewCloudWorkspaceSubscriptionSeatPurchase)
+					r.Post("/seats/purchases", h.PurchaseCloudWorkspaceSubscriptionSeats)
+					r.Post("/seats/reconcile", h.ReconcileCloudWorkspaceSubscriptionSeats)
+					r.Post("/plan-changes/preview", h.PreviewCloudWorkspaceSubscriptionPlanChange)
+					r.Post("/plan-changes", h.ChangeCloudWorkspaceSubscriptionPlan)
+					r.Post("/portal-sessions", h.CreateCloudWorkspaceSubscriptionPortal)
+					r.Post("/autopilot-addon/checkout-sessions", h.CreateCloudWorkspaceAutopilotAddonCheckout)
+					r.Get("/autopilot-addon/checkout-sessions/{sessionId}", h.GetCloudWorkspaceAutopilotAddonCheckout)
+				})
 			})
 		})
 
@@ -3194,13 +3179,26 @@ type peerTokenResolver struct {
 	queries *db.Queries
 }
 
-func (r *peerTokenResolver) ResolvePeerToken(ctx context.Context, token string) (string, string, string, bool) {
+func (r *peerTokenResolver) ResolvePeerToken(ctx context.Context, token string) (string, string, string, string, bool) {
 	grant, err := r.queries.GetActivePeerGrantByTokenHash(ctx, auth.HashToken(token))
 	if err != nil {
-		return "", "", "", false
+		return "", "", "", "", false
 	}
-	go r.queries.UpdatePeerGrantLastUsed(context.Background(), grant.ID)
-	return util.UUIDToString(grant.UserID), util.UUIDToString(grant.WorkspaceID), grant.Role, true
+	grantID := grant.ID
+	go func() {
+		tctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = r.queries.UpdatePeerGrantLastUsed(tctx, grantID)
+	}()
+	return util.UUIDToString(grant.ID), util.UUIDToString(grant.UserID), util.UUIDToString(grant.WorkspaceID), grant.Role, true
+}
+
+func (r *peerTokenResolver) IsPeerGrantActive(ctx context.Context, grantID string) (bool, error) {
+	id, err := util.ParseUUID(grantID)
+	if err != nil {
+		return false, nil
+	}
+	return r.queries.IsPeerGrantActive(ctx, id)
 }
 
 // parseUUID is a thin alias for util.MustParseUUID. Call sites here are all

@@ -54,11 +54,52 @@ func (h *Hub) registerClient(client *Client) {
 	M.ConnectsTotal.Add(1)
 	M.ActiveConnections.Add(1)
 	h.subscribe(client, ScopeWorkspace, client.workspaceID)
-	h.subscribe(client, ScopeUser, client.userID)
+	// Peer-authenticated sockets are bound to one workspace and must never
+	// receive cross-workspace user-scope events (SendToUser).
+	if client.peerGrantID == "" {
+		h.subscribe(client, ScopeUser, client.userID)
+	}
 	if client.workspaceID != "" && client.userID != "" {
 		h.subscribe(client, ScopeWorkspaceMember, WorkspaceMemberScopeID(client.workspaceID, client.userID))
 	}
 	slog.Info("ws client connected", "workspace_id", client.workspaceID, "user_id", client.userID, "total_clients", total)
+}
+
+// DisconnectPeerGrant immediately terminates every active WebSocket connection
+// authenticated with the given peer grant ID on this node. Cross-node replicas
+// also fail closed before their next write via authorizePeerGrantWrite.
+func (h *Hub) DisconnectPeerGrant(grantID string) {
+	if h == nil || grantID == "" {
+		return
+	}
+	h.mu.RLock()
+	var targets []*Client
+	for c := range h.clients {
+		if c.peerGrantID == grantID {
+			targets = append(targets, c)
+		}
+	}
+	h.mu.RUnlock()
+	for _, c := range targets {
+		h.stopClient(c, nil, time.Time{})
+	}
+}
+
+func (h *Hub) authorizePeerGrantWrite(grantID string) bool {
+	h.mu.RLock()
+	peerR := h.peerResolver
+	h.mu.RUnlock()
+	if peerR == nil {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), membershipLookupTimeout)
+	defer cancel()
+	active, err := peerR.IsPeerGrantActive(ctx, grantID)
+	if err != nil {
+		slog.Warn("ws peer grant active lookup failed", "grant_id", grantID, "error", err)
+		return false
+	}
+	return active
 }
 
 // DisconnectMember is a post-commit signal, not an authorization cache. Check
@@ -178,6 +219,10 @@ drain:
 		}
 	}
 	if !c.hub.authorizeWrites(MembershipIdentity{WorkspaceID: c.workspaceID, UserID: c.userID}) {
+		c.hub.stopClient(c, nil, time.Time{})
+		return false
+	}
+	if c.peerGrantID != "" && !c.hub.authorizePeerGrantWrite(c.peerGrantID) {
 		c.hub.stopClient(c, nil, time.Time{})
 		return false
 	}

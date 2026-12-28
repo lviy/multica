@@ -10,6 +10,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/multica-ai/multica/server/internal/logger"
+	"github.com/multica-ai/multica/server/internal/middleware"
 	"github.com/multica-ai/multica/server/internal/projectaccess"
 	"github.com/multica-ai/multica/server/internal/util"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
@@ -34,6 +35,15 @@ func (h *Handler) hiddenProjects(r *http.Request, workspaceID string) (projectac
 		return projectaccess.ForPrincipals(ctx, h.Queries, wsUUID)
 	}
 	if m, ok := ctxMember(ctx); ok && m.WorkspaceID == wsUUID && m.UserID == userUUID {
+		m.Role = middleware.CapPeerMemberRole(r, m.Role)
+		return projectaccess.ForMember(ctx, h.Queries, m)
+	}
+	if r.Header.Get("X-Actor-Source") == "peer_token" {
+		m, err := h.getWorkspaceMember(ctx, userID, workspaceID)
+		if err != nil {
+			return projectaccess.ForPrincipals(ctx, h.Queries, wsUUID)
+		}
+		m.Role = middleware.CapPeerMemberRole(r, m.Role)
 		return projectaccess.ForMember(ctx, h.Queries, m)
 	}
 	return projectaccess.ForPrincipals(ctx, h.Queries, wsUUID, userUUID)

@@ -18,6 +18,7 @@ import (
 	"github.com/multica-ai/multica/server/internal/entitlement"
 	"github.com/multica-ai/multica/server/internal/featureflags"
 	"github.com/multica-ai/multica/server/internal/logger"
+	"github.com/multica-ai/multica/server/internal/middleware"
 	"github.com/multica-ai/multica/server/internal/projectaccess"
 	"github.com/multica-ai/multica/server/internal/seatcapacity"
 	"github.com/multica-ai/multica/server/internal/util"
@@ -80,10 +81,10 @@ func (h *Handler) requireGuestAddition(w http.ResponseWriter, r *http.Request, w
 // itself is enforced by projectaccess and the agent invocation gate.
 func (h *Handler) isGuest(r *http.Request, workspaceID, userID string) bool {
 	if m, ok := ctxMember(r.Context()); ok && uuidToString(m.WorkspaceID) == workspaceID && uuidToString(m.UserID) == userID {
-		return projectaccess.IsGuestRole(m.Role)
+		return projectaccess.IsGuestRole(middleware.CapPeerMemberRole(r, m.Role))
 	}
 	m, err := h.getWorkspaceMember(r.Context(), userID, workspaceID)
-	return err == nil && projectaccess.IsGuestRole(m.Role)
+	return err == nil && projectaccess.IsGuestRole(middleware.CapPeerMemberRole(r, m.Role))
 }
 
 // guestMentionForbidden reports whether content carries a mention a guest may

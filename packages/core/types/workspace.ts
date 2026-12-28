@@ -33,7 +33,7 @@ export interface Workspace {
 
 export type PeerInviteRole = "member" | "guest";
 export type PeerAccessMode = "read_write" | "read_only";
-export type PeerStatus = "connected" | "revoked" | "unreachable";
+type PeerStatus = "connected" | "revoked" | "unreachable";
 
 export interface PeerInvite {
   id: string;

@@ -108,6 +108,26 @@ func (q *Queries) CreatePeerInvite(ctx context.Context, arg CreatePeerInvitePara
 	return i, err
 }
 
+const deletePeerGrantsByWorkspace = `-- name: DeletePeerGrantsByWorkspace :exec
+DELETE FROM peer_grants
+WHERE workspace_id = $1
+`
+
+func (q *Queries) DeletePeerGrantsByWorkspace(ctx context.Context, workspaceID pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, deletePeerGrantsByWorkspace, workspaceID)
+	return err
+}
+
+const deletePeerInvitesByWorkspace = `-- name: DeletePeerInvitesByWorkspace :exec
+DELETE FROM peer_invites
+WHERE workspace_id = $1
+`
+
+func (q *Queries) DeletePeerInvitesByWorkspace(ctx context.Context, workspaceID pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, deletePeerInvitesByWorkspace, workspaceID)
+	return err
+}
+
 const deletePeerWorkspaceMount = `-- name: DeletePeerWorkspaceMount :one
 DELETE FROM peer_workspace_mounts
 WHERE id = $1 AND user_id = $2
@@ -341,6 +361,21 @@ func (q *Queries) GetPeerWorkspaceMountByUserAndRemoteWorkspaceID(ctx context.Co
 		&i.UpdatedAt,
 	)
 	return i, err
+}
+
+const isPeerGrantActive = `-- name: IsPeerGrantActive :one
+SELECT EXISTS (
+    SELECT 1 FROM peer_grants
+    WHERE id = $1
+      AND revoked_at IS NULL
+)
+`
+
+func (q *Queries) IsPeerGrantActive(ctx context.Context, id pgtype.UUID) (bool, error) {
+	row := q.db.QueryRow(ctx, isPeerGrantActive, id)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
 }
 
 const listAgentReadablePeerMountsByUser = `-- name: ListAgentReadablePeerMountsByUser :many

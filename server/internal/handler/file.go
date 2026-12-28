@@ -21,6 +21,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/multica-ai/multica/server/internal/imagemetadata"
+	"github.com/multica-ai/multica/server/internal/middleware"
 	"github.com/multica-ai/multica/server/internal/projectaccess"
 	"github.com/multica-ai/multica/server/internal/service"
 	"github.com/multica-ai/multica/server/internal/storage"
@@ -475,6 +476,7 @@ func (h *Handler) UploadFile(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusForbidden, "not a member of this workspace")
 			return
 		}
+		member.Role = middleware.CapPeerMemberRole(r, member.Role)
 
 		uploaderType, uploaderID := h.resolveActor(r, userID, workspaceID)
 
@@ -947,7 +949,9 @@ func (h *Handler) loadAttachmentForDownload(w http.ResponseWriter, r *http.Reque
 		writeError(w, http.StatusNotFound, "attachment not found")
 		return db.Attachment{}, false
 	}
-	if h.MembershipCache.Get(r.Context(), userID, workspaceID) {
+	// A peer_token may cap a full member down to guest, so bypass the
+	// non-guest MembershipCache shortcut and evaluate the capped role.
+	if r.Header.Get("X-Actor-Source") != "peer_token" && h.MembershipCache.Get(r.Context(), userID, workspaceID) {
 		if !h.requireAttachmentVisible(w, r, workspaceID, att) {
 			return db.Attachment{}, false
 		}
@@ -958,7 +962,10 @@ func (h *Handler) loadAttachmentForDownload(w http.ResponseWriter, r *http.Reque
 		writeError(w, http.StatusNotFound, "attachment not found")
 		return db.Attachment{}, false
 	}
-	h.cacheMembership(r.Context(), member)
+	member.Role = middleware.CapPeerMemberRole(r, member.Role)
+	if r.Header.Get("X-Actor-Source") != "peer_token" {
+		h.cacheMembership(r.Context(), member)
+	}
 	if !h.requireAttachmentVisible(w, r, workspaceID, att) {
 		return db.Attachment{}, false
 	}

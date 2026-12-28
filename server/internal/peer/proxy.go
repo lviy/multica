@@ -1,6 +1,7 @@
 package peer
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -20,11 +21,14 @@ import (
 )
 
 const (
-	maxJSONRewriteBytes = 32 << 20 // 32 MiB safety cap for JSON body rewriting
-	defaultHTTPTimeout  = 60 * time.Second
-	wsDialTimeout       = 10 * time.Second
-	wsAuthTimeout       = 10 * time.Second
+	maxJSONRewriteBytes   = 32 << 20 // 32 MiB safety cap for JSON body rewriting
+	maxPeerWSMessageBytes = 4 << 20  // 4 MiB safety cap for inbound upstream WS frames
+	defaultHTTPTimeout    = 60 * time.Second
+	wsDialTimeout         = 10 * time.Second
+	wsAuthTimeout         = 10 * time.Second
 )
+
+const defaultAssetProxyCSP = "default-src 'none'; img-src 'self' data:; media-src 'self'; frame-ancestors 'self'; object-src 'none'; base-uri 'none'; form-action 'none'"
 
 // ProxyTarget holds the decrypted peer mount details required to forward an
 // HTTP request, asset fetch, or WebSocket stream to the remote host instance.
@@ -39,6 +43,7 @@ type ProxyTarget struct {
 	Status                 string
 	AllowAgentRead         bool
 	PeerToken              string
+	AssetCSP               string
 	RewriteWorkspaceObject bool
 	OnStatus               func(status, lastErr string)
 }
@@ -78,10 +83,16 @@ func NewHTTPClient(timeout time.Duration, followRedirects bool) *http.Client {
 			if isBlockedMetadataHost(req.URL.Hostname()) {
 				return errors.New("redirect target host is not allowed")
 			}
-			// Never leak the peer bearer token to a different host (e.g., S3).
+			// Never leak the peer bearer token to a different host (e.g., S3),
+			// and refuse cross-host redirects into loopback / link-local /
+			// unspecified addresses so a compromised peer cannot SSRF local
+			// loopback-only endpoints on the guest instance.
 			if len(via) > 0 && !strings.EqualFold(req.URL.Host, via[0].URL.Host) {
 				req.Header.Del("Authorization")
 				req.Header.Del(PeerHopHeader)
+				if isUnsafeCrossHostRedirectHost(req.Context(), req.URL.Hostname()) {
+					return errors.New("cross-host redirect to loopback or link-local address is not allowed")
+				}
 			}
 			return nil
 		}
@@ -133,21 +144,49 @@ var hopByHopHeaders = map[string]struct{}{
 	"Upgrade":             {},
 }
 
+// isUnsafeCrossHostRedirectHost blocks cross-host redirects to loopback,
+// link-local, or unspecified addresses (both literal and DNS-resolved).
+func isUnsafeCrossHostRedirectHost(ctx context.Context, host string) bool {
+	h := strings.ToLower(strings.TrimSpace(strings.Trim(host, "[]")))
+	if h == "" || h == "localhost" || strings.HasSuffix(h, ".localhost") {
+		return true
+	}
+	if addr, err := netip.ParseAddr(h); err == nil {
+		return isUnsafeRedirectIP(addr)
+	}
+	lookupCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	ips, err := net.DefaultResolver.LookupNetIP(lookupCtx, "ip", h)
+	if err != nil || len(ips) == 0 {
+		return true
+	}
+	for _, ip := range ips {
+		if isUnsafeRedirectIP(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+func isUnsafeRedirectIP(addr netip.Addr) bool {
+	addr = addr.Unmap()
+	return isBlockedMetadataIP(addr) || addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsUnspecified()
+}
+
 // strippedRequestHeaders are local auth/actor headers that must never leak to
 // the remote peer instance.
 var strippedRequestHeaders = map[string]struct{}{
-	"Authorization":      {},
-	"Cookie":             {},
-	"X-Csrf-Token":       {},
-	"X-User-Id":          {},
-	"X-User-Email":       {},
-	"X-Actor-Source":     {},
-	"X-Agent-Id":         {},
-	"X-Task-Id":          {},
-	"X-Peer-Access-Mode": {},
-	"X-Peer-Grant-Id":    {},
-	"Accept-Encoding":    {},
-	"Host":               {},
+	"Authorization":     {},
+	"Cookie":            {},
+	"X-Csrf-Token":      {},
+	"X-User-Id":         {},
+	"X-User-Email":      {},
+	"X-Actor-Source":    {},
+	"X-Agent-Id":        {},
+	"X-Task-Id":         {},
+	"X-Peer-Grant-Role": {},
+	"Accept-Encoding":   {},
+	"Host":              {},
 }
 
 // ProxyHTTP forwards a workspace-scoped HTTP request to the remote host
@@ -203,11 +242,10 @@ func ProxyAsset(client *http.Client, w http.ResponseWriter, r *http.Request, ass
 	}
 	upReq.Header.Set("Authorization", "Bearer "+target.PeerToken)
 	upReq.Header.Set(PeerHopHeader, "1")
-	if accept := r.Header.Get("Accept"); accept != "" {
-		upReq.Header.Set("Accept", accept)
-	}
-	if ifNoneMatch := r.Header.Get("If-None-Match"); ifNoneMatch != "" {
-		upReq.Header.Set("If-None-Match", ifNoneMatch)
+	for _, hdr := range []string{"Accept", "If-None-Match", "If-Modified-Since", "Range", "If-Range"} {
+		if val := r.Header.Get(hdr); val != "" {
+			upReq.Header.Set(hdr, val)
+		}
 	}
 
 	resp, err := client.Do(upReq)
@@ -220,19 +258,48 @@ func ProxyAsset(client *http.Client, w http.ResponseWriter, r *http.Request, ass
 
 	handleUpstreamStatus(target, resp.StatusCode)
 
-	for _, hdr := range []string{"Content-Type", "Content-Disposition", "Cache-Control", "ETag", "Last-Modified", "Content-Length"} {
+	for _, hdr := range []string{"Content-Type", "Content-Disposition", "Cache-Control", "ETag", "Last-Modified", "Content-Length", "Accept-Ranges", "Content-Range"} {
 		if val := resp.Header.Get(hdr); val != "" {
 			w.Header().Set(hdr, val)
 		}
 	}
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	csp := target.AssetCSP
+	if csp == "" {
+		csp = defaultAssetProxyCSP
+	}
+	w.Header().Set("Content-Security-Policy", csp)
 	w.WriteHeader(resp.StatusCode)
 	_, _ = io.Copy(w, resp.Body)
 }
 
 func forwardHTTP(client *http.Client, w http.ResponseWriter, r *http.Request, upstreamURL string, target ProxyTarget, forwardBody bool) {
 	var body io.Reader
+	var contentLength int64 = -1
 	if forwardBody && r.Body != nil && r.Method != http.MethodGet && r.Method != http.MethodHead {
-		body = r.Body
+		reqContentType := strings.ToLower(r.Header.Get("Content-Type"))
+		if strings.Contains(reqContentType, "application/json") && target.MountID != "" {
+			rawReq, readErr := io.ReadAll(io.LimitReader(r.Body, maxJSONRewriteBytes+1))
+			if readErr != nil {
+				writeProxyError(w, http.StatusBadRequest, "failed to read request body")
+				return
+			}
+			if len(rawReq) <= maxJSONRewriteBytes {
+				outReq := unrewriteJSONBody(rawReq, target.MountID)
+				body = bytes.NewReader(outReq)
+				contentLength = int64(len(outReq))
+			} else {
+				body = io.MultiReader(bytes.NewReader(rawReq), r.Body)
+				if r.ContentLength > 0 {
+					contentLength = r.ContentLength
+				}
+			}
+		} else {
+			body = r.Body
+			if r.ContentLength > 0 {
+				contentLength = r.ContentLength
+			}
+		}
 	}
 	method := r.Method
 	if !forwardBody {
@@ -244,8 +311,8 @@ func forwardHTTP(client *http.Client, w http.ResponseWriter, r *http.Request, up
 		writeProxyError(w, http.StatusBadGateway, "failed to construct peer request")
 		return
 	}
-	if forwardBody && r.ContentLength > 0 {
-		upReq.ContentLength = r.ContentLength
+	if contentLength >= 0 {
+		upReq.ContentLength = contentLength
 	}
 
 	// Copy safe client headers, stripping local auth & hop-by-hop headers.
@@ -379,6 +446,7 @@ func ProxyWebSocket(ctx context.Context, clientConn *websocket.Conn, sendAuthAck
 		return
 	}
 	defer upstreamConn.Close()
+	upstreamConn.SetReadLimit(maxPeerWSMessageBytes)
 
 	// Authenticate with host using first-frame mpt_ token.
 	authFrame, _ := json.Marshal(map[string]any{
@@ -437,6 +505,16 @@ func ProxyWebSocket(ctx context.Context, clientConn *websocket.Conn, sendAuthAck
 			_ = upstreamConn.Close()
 		})
 	}
+
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		select {
+		case <-ctx.Done():
+			closeBoth()
+		case <-done:
+		}
+	}()
 
 	var wg sync.WaitGroup
 	wg.Add(2)

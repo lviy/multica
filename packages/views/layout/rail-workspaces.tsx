@@ -232,14 +232,16 @@ export function RailWorkspaces() {
                     </>
                   )}
                   {isCurrent && <Check />}
-                  <span className="relative flex size-5 shrink-0 items-center justify-center">
-                    <span className="flex transition-opacity duration-150 motion-reduce:transition-none group-hover/workspace:opacity-0 group-data-highlighted/workspace:opacity-0">
-                      {ws.pinned_at ? (
-                        <Pin className={cn("size-4 fill-current", !isCurrent && unreadIds.has(ws.id) ? "text-brand" : "text-muted-foreground")} />
-                      ) : !isCurrent && unreadIds.has(ws.id) ? <UnreadDot /> : null}
+                  {!ws.is_peer && (
+                    <span className="relative flex size-5 shrink-0 items-center justify-center">
+                      <span className="flex transition-opacity duration-150 motion-reduce:transition-none group-hover/workspace:opacity-0 group-data-highlighted/workspace:opacity-0">
+                        {ws.pinned_at ? (
+                          <Pin className={cn("size-4 fill-current", !isCurrent && unreadIds.has(ws.id) ? "text-brand" : "text-muted-foreground")} />
+                        ) : !isCurrent && unreadIds.has(ws.id) ? <UnreadDot /> : null}
+                      </span>
+                      <PinButton pinned={!!ws.pinned_at} unread={!isCurrent && unreadIds.has(ws.id)} onToggle={() => setPinned.mutate({ workspaceId: ws.id, pinned: !ws.pinned_at })} />
                     </span>
-                    <PinButton pinned={!!ws.pinned_at} unread={!isCurrent && unreadIds.has(ws.id)} onToggle={() => setPinned.mutate({ workspaceId: ws.id, pinned: !ws.pinned_at })} />
-                  </span>
+                  )}
                   {inOtherWindow && <OtherWindowMarker />}
                   {openInNewWindow && <NewWindowButton onOpen={openInNewWindow} />}
                 </DropdownMenuItem>
@@ -329,11 +331,15 @@ function WorkspaceTileMenu({
             </div>
           </div>
         </div>
-        <DropdownMenuSeparator />
-        <DropdownMenuItem onClick={() => setPinned.mutate({ workspaceId: workspace.id, pinned: !pinned })}>
-          {pinned ? <PinOff /> : <Pin />}
-          {pinned ? t(($) => $.rail.unpin_workspace) : t(($) => $.rail.pin_workspace)}
-        </DropdownMenuItem>
+        {!workspace.is_peer && (
+          <>
+            <DropdownMenuSeparator />
+            <DropdownMenuItem onClick={() => setPinned.mutate({ workspaceId: workspace.id, pinned: !pinned })}>
+              {pinned ? <PinOff /> : <Pin />}
+              {pinned ? t(($) => $.rail.unpin_workspace) : t(($) => $.rail.pin_workspace)}
+            </DropdownMenuItem>
+          </>
+        )}
         <DropdownMenuSeparator />
         <DropdownMenuItem onClick={() => void copyLink()}>
           <Link2 />

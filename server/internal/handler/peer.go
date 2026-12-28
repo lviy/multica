@@ -419,16 +419,20 @@ func (h *Handler) RevokePeerGrant(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if _, err := h.Queries.RevokePeerGrant(r.Context(), db.RevokePeerGrantParams{
+	revokedID, err := h.Queries.RevokePeerGrant(r.Context(), db.RevokePeerGrantParams{
 		ID:          grantUUID,
 		WorkspaceID: wsUUID,
-	}); err != nil {
+	})
+	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			writeError(w, http.StatusNotFound, "peer grant not found")
 			return
 		}
 		writeError(w, http.StatusInternalServerError, "failed to revoke peer grant")
 		return
+	}
+	if h.Hub != nil {
+		h.Hub.DisconnectPeerGrant(uuidToString(revokedID))
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -594,13 +598,17 @@ func (h *Handler) RevokeSelfPeerGrant(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "peer token required")
 		return
 	}
-	if _, err := h.Queries.RevokePeerGrantByTokenHash(r.Context(), auth.HashToken(token)); err != nil {
+	revokedID, err := h.Queries.RevokePeerGrantByTokenHash(r.Context(), auth.HashToken(token))
+	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			writeError(w, http.StatusUnauthorized, "invalid peer token")
 			return
 		}
 		writeError(w, http.StatusInternalServerError, "failed to revoke peer grant")
 		return
+	}
+	if h.Hub != nil {
+		h.Hub.DisconnectPeerGrant(uuidToString(revokedID))
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -982,6 +990,12 @@ func (h *Handler) pickAvailablePeerSlug(ctx context.Context, userID pgtype.UUID,
 // proxies them to the remote host instance.
 func (h *Handler) PeerProxyMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Short-circuit immediately when peer sharing is disabled so local
+		// traffic pays zero extra DB queries.
+		if h.PeerSecretBox == nil {
+			next.ServeHTTP(w, r)
+			return
+		}
 		// An mpt_ peer token is always bound to a local workspace on the host
 		// that issued it (enforced by Auth); never cascade-proxy it further.
 		if r.Header.Get("X-Actor-Source") == "peer_token" {
@@ -1122,6 +1136,7 @@ func (h *Handler) makeProxyTarget(mount db.PeerWorkspaceMount, plainToken string
 		Status:                 mount.Status,
 		AllowAgentRead:         mount.AllowAgentRead,
 		PeerToken:              plainToken,
+		AssetCSP:               attachmentPreviewCSPHeader(h.cfg.AttachmentFrameAncestors),
 		RewriteWorkspaceObject: rewriteWorkspaceObj,
 		OnStatus: func(status, lastErr string) {
 			var errText pgtype.Text

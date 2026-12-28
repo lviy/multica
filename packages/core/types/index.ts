@@ -138,7 +138,6 @@ export type {
   ShareLinkInfo,
   PeerInviteRole,
   PeerAccessMode,
-  PeerStatus,
   PeerInvite,
   PeerGrant,
   PeerMount,
