@@ -84,6 +84,8 @@ import type {
   ProjectActivityPage,
   ListProjectsResponse,
   MemberWithUser,
+  PeerInvite,
+  PeerMount,
   IssueProperty,
   ListPropertiesResponse,
   QuickAction,
@@ -5267,14 +5269,96 @@ export const EMPTY_TEAM_APP_IMPACT: TeamAppImpact = {
   pending_requests: 0,
 };
 
-// Only `pinned_at` is new here; every other field keeps its pre-schema
-// leniency so one odd workspace can never empty the whole switcher.
+export const PeerInviteSchema = z.object({
+  id: z.string().catch(""),
+  workspace_id: z.string().catch(""),
+  invitee_email: z.string().catch(""),
+  role: z.enum(["member", "guest"]).catch("member"),
+  access_mode: z.enum(["read_write", "read_only"]).catch("read_only"),
+  pairing_code: z.string().optional().catch(undefined),
+  status: z.enum(["pending", "redeemed", "revoked", "expired"]).optional().catch(undefined),
+  expires_at: z.string().catch(""),
+  created_at: z.string().catch(""),
+}).loose();
+export const PeerInviteListSchema = PeerInviteSchema.array();
+export const EMPTY_PEER_INVITE: PeerInvite = {
+  id: "",
+  workspace_id: "",
+  invitee_email: "",
+  role: "member",
+  access_mode: "read_only",
+  expires_at: "",
+  created_at: "",
+};
+
+export const PeerGrantSchema = z.object({
+  id: z.string().catch(""),
+  workspace_id: z.string().catch(""),
+  user_id: z.string().catch(""),
+  invitee_email: z.string().catch(""),
+  peer_instance_name: z.string().catch(""),
+  role: z.enum(["member", "guest"]).catch("member"),
+  access_mode: z.enum(["read_write", "read_only"]).catch("read_only"),
+  token_prefix: z.string().catch(""),
+  last_used_at: z.string().nullable().catch(null),
+  revoked_at: z.string().nullable().catch(null),
+  created_at: z.string().catch(""),
+}).loose();
+export const PeerGrantListSchema = PeerGrantSchema.array();
+
+export const PeerMountSchema = z.object({
+  id: z.string().catch(""),
+  remote_server_url: z.string().catch(""),
+  remote_workspace_id: z.string().catch(""),
+  remote_workspace_slug: z.string().catch(""),
+  local_slug: z.string().catch(""),
+  remote_workspace_name: z.string().catch(""),
+  remote_issue_prefix: z.string().catch(""),
+  remote_description: z.string().nullable().catch(null),
+  remote_avatar_url: z.string().nullable().catch(null),
+  role: z.enum(["member", "guest"]).catch("member"),
+  access_mode: z.enum(["read_write", "read_only"]).catch("read_only"),
+  allow_agent_read: z.boolean().catch(false),
+  status: z.enum(["connected", "revoked", "unreachable"]).catch("unreachable"),
+  last_error: z.string().nullable().catch(null),
+  created_at: z.string().catch(""),
+  updated_at: z.string().catch(""),
+}).loose();
+export const PeerMountListSchema = PeerMountSchema.array();
+export const EMPTY_PEER_MOUNT: PeerMount = {
+  id: "",
+  remote_server_url: "",
+  remote_workspace_id: "",
+  remote_workspace_slug: "",
+  local_slug: "",
+  remote_workspace_name: "",
+  remote_issue_prefix: "",
+  remote_description: null,
+  remote_avatar_url: null,
+  role: "member",
+  access_mode: "read_only",
+  allow_agent_read: false,
+  status: "unreachable",
+  last_error: null,
+  created_at: "",
+  updated_at: "",
+};
+
+// Keep the list lenient so one odd workspace can never empty the switcher;
+// peer metadata is additive and remains optional for older servers.
 export const WorkspaceListItemSchema = z.object({
   id: z.string(),
   name: z.string(),
   slug: z.string(),
   created_at: z.string(),
   pinned_at: z.iso.datetime({ offset: true }).nullable().optional().catch(null).default(null),
+  is_peer: z.boolean().optional().catch(undefined),
+  peer_mount_id: z.string().optional().catch(undefined),
+  peer_origin: z.string().optional().catch(undefined),
+  peer_role: z.string().optional().catch(undefined),
+  peer_access_mode: z.enum(["read_write", "read_only"]).optional().catch(undefined),
+  peer_status: z.enum(["connected", "revoked", "unreachable"]).optional().catch(undefined),
+  allow_agent_read: z.boolean().optional().catch(undefined),
 }).loose();
 
 export const WorkspacePinnedSchema = z.object({

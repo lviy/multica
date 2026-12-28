@@ -116,6 +116,7 @@ import { resolveSettingsLocation, settingsHref } from "./settings-navigation";
 import { formatStripeMinorAmount } from "./billing-format";
 import { PaidFeatureNotice, usePaidFeatureErrorMessage } from "../../billing";
 import { GuestProjectsDialog, GuestProjectsField, useShareableProjects } from "./guest-projects";
+import { PeerSharingSection } from "./peer-sharing-section";
 import {
   isSingleSeatInvitePreview,
   purchasedSeatIsReadyForInvitation,
@@ -1371,6 +1372,10 @@ export function MembersTab() {
           <ObjectSectionEmpty icon={Link} description={t(($) => $.members.no_share_links)} />
         )}
       </section>
+
+      {canManageWorkspace && workspace && !workspace.is_peer ? (
+        <PeerSharingSection workspaceId={workspace.id} />
+      ) : null}
 
       <Dialog
         open={inviteOpen}

@@ -1,10 +1,10 @@
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { forgetLocalSearchIndex } from "../search-index/instance";
-import type { Workspace } from "../types";
+import type { PeerAccessMode, PeerInviteRole, PeerMount, Workspace } from "../types";
 import { api } from "../api";
 import { defaultStorage } from "../platform/storage";
 import { clearWorkspaceStorage } from "../platform/storage-cleanup";
-import { workspaceKeys } from "./queries";
+import { peerKeys, workspaceKeys } from "./queries";
 import { sortWorkspaces } from "./sort-workspaces";
 import {
   markWorkspaceDeletePending,
@@ -194,5 +194,82 @@ export function useSetWorkspacePinned() {
       if (context?.previous) qc.setQueryData(workspaceKeys.list(), context.previous);
     },
     onSettled: () => { void qc.invalidateQueries({ queryKey: workspaceKeys.list() }); },
+  });
+}
+
+function invalidatePeerMountQueries(qc: QueryClient) {
+  return Promise.all([
+    qc.invalidateQueries({ queryKey: peerKeys.mounts() }),
+    qc.invalidateQueries({ queryKey: workspaceKeys.list() }),
+  ]);
+}
+
+export function useConnectPeerMount() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (data: { pairing_code: string; local_slug?: string; allow_agent_read?: boolean }) =>
+      api.connectPeerMount(data),
+    onSuccess: (mount) => {
+      qc.setQueryData<PeerMount[]>(peerKeys.mounts(), (current) =>
+        current ? [...current.filter((item) => item.id !== mount.id), mount] : [mount]);
+    },
+    onSettled: () => invalidatePeerMountQueries(qc),
+  });
+}
+
+export function useUpdatePeerMount() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ mountId, ...data }: {
+      mountId: string;
+      allow_agent_read?: boolean;
+      local_slug?: string;
+    }) => api.updatePeerMount(mountId, data),
+    onSuccess: (mount) => {
+      qc.setQueryData<PeerMount[]>(peerKeys.mounts(), (current) =>
+        current?.map((item) => item.id === mount.id ? mount : item));
+    },
+    onSettled: () => invalidatePeerMountQueries(qc),
+  });
+}
+
+export function useDisconnectPeerMount() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (mountId: string) => api.disconnectPeerMount(mountId),
+    onSuccess: (_data, mountId) => {
+      qc.setQueryData<PeerMount[]>(peerKeys.mounts(), (current) =>
+        current?.filter((item) => item.id !== mountId));
+    },
+    onSettled: () => invalidatePeerMountQueries(qc),
+  });
+}
+
+export function useCreatePeerInvite(wsId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (data: {
+      invitee_email: string;
+      role: PeerInviteRole;
+      access_mode: PeerAccessMode;
+      expires_in_hours?: number;
+    }) => api.createPeerInvite(wsId, data),
+    onSettled: () => qc.invalidateQueries({ queryKey: peerKeys.invites(wsId) }),
+  });
+}
+
+export function useRevokePeerInvite(wsId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (inviteId: string) => api.revokePeerInvite(wsId, inviteId),
+    onSettled: () => qc.invalidateQueries({ queryKey: peerKeys.invites(wsId) }),
+  });
+}
+
+export function useRevokePeerGrant(wsId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (grantId: string) => api.revokePeerGrant(wsId, grantId),
+    onSettled: () => qc.invalidateQueries({ queryKey: peerKeys.grants(wsId) }),
   });
 }

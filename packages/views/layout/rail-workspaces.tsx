@@ -2,7 +2,7 @@
 
 import { useMemo, useState, type MouseEvent } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { AppWindow, Check, Link2, Mail, Pin, PinOff, Plus, Settings, UserPlus } from "@multica/ui/icons";
+import { AppWindow, Check, Link2, Mail, Network, Pin, PinOff, Plus, Settings, UserPlus } from "@multica/ui/icons";
 import { toast } from "sonner";
 import { copyText } from "@multica/ui/lib/clipboard";
 import type { api } from "@multica/core/api";
@@ -32,7 +32,9 @@ import {
   DropdownMenuTrigger,
 } from "@multica/ui/components/ui/dropdown-menu";
 import { Kbd, KbdGlyph } from "@multica/ui/components/ui/kbd";
+import { Badge } from "@multica/ui/components/ui/badge";
 import { cn } from "@multica/ui/lib/utils";
+import { PeerMountsDialog } from "./peer-mounts-dialog";
 import { useRowMenu } from "../common/point-menu";
 import { useT } from "../i18n";
 import { AppLink, useNavigation } from "../navigation";
@@ -148,6 +150,7 @@ export function RailWorkspaces() {
   const { openWorkspaceInNewWindow, workspacesInOtherWindows } = useNavigation();
   // Read when the menu opens: other windows switch workspaces independently.
   const [inOtherWindows, setInOtherWindows] = useState(EMPTY_SLUGS);
+  const [peerMountsOpen, setPeerMountsOpen] = useState(false);
 
   // Right-click on the tile opens a menu for the current workspace itself.
   const tileMenu = useRowMenu();
@@ -216,6 +219,18 @@ export function RailWorkspaces() {
                 >
                   <WorkspaceAvatar name={ws.name} avatarUrl={ws.avatar_url} size="sm" />
                   <span className="min-w-0 flex-1 truncate">{ws.name}</span>
+                  {ws.is_peer && (
+                    <>
+                      <Badge variant="secondary" className="shrink-0">{t(($) => $.rail.peer.badge)}</Badge>
+                      {(ws.peer_status === "revoked" || ws.peer_status === "unreachable") && (
+                        <Badge variant="destructive" className="shrink-0">
+                          {ws.peer_status === "revoked"
+                            ? t(($) => $.rail.peer.status.revoked)
+                            : t(($) => $.rail.peer.status.unreachable)}
+                        </Badge>
+                      )}
+                    </>
+                  )}
                   {isCurrent && <Check />}
                   <span className="relative flex size-5 shrink-0 items-center justify-center">
                     <span className="flex transition-opacity duration-150 motion-reduce:transition-none group-hover/workspace:opacity-0 group-data-highlighted/workspace:opacity-0">
@@ -259,8 +274,21 @@ export function RailWorkspaces() {
               </DropdownMenuGroup>
             </>
           )}
+          <DropdownMenuSeparator />
+          <DropdownMenuGroup>
+            <DropdownMenuItem onClick={() => setPeerMountsOpen(true)}>
+              <Network />
+              {t(($) => $.rail.peer.connect_entry)}
+            </DropdownMenuItem>
+          </DropdownMenuGroup>
         </DropdownMenuContent>
       </DropdownMenu>
+      <PeerMountsDialog
+        open={peerMountsOpen}
+        onOpenChange={setPeerMountsOpen}
+        currentWorkspace={current}
+        workspaces={workspaces}
+      />
     </>
   );
 }
