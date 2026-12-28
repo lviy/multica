@@ -123,6 +123,9 @@ var workspaceDeletionManifest = map[string]workspaceDeleteAction{
 	"agent_mcp_server":                   workspaceDelete,
 	"workspace_mcp_server":               workspaceDelete,
 	"notification_preference":            workspaceDelete,
+	"peer_grants":                        workspaceDelete,
+	"peer_invites":                       workspaceDelete,
+	"peer_workspace_mounts":              workspaceDeleteKeep, // user-scoped remote peer mounts, no local workspace_id
 	"personal_access_token":              workspaceDeleteKeep,
 	"pinned_item":                        workspaceDelete,
 	"plugin_installation":                workspaceDelete,

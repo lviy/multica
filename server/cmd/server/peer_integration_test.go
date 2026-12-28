@@ -880,8 +880,8 @@ func TestPeerDualInstanceEndToEnd(t *testing.T) {
 
 	// Anti-loop header rejected by Guest B PeerProxy -> 400.
 	rLoop := peerTestRequest(t, http.MethodGet, guestSrv.URL+"/api/issues", guestJWT, map[string]string{
-		"X-Workspace-Slug":   mount.LocalSlug,
-		peer.PeerHopHeader:   "1",
+		"X-Workspace-Slug": mount.LocalSlug,
+		peer.PeerHopHeader: "1",
 	}, nil)
 	if rLoop.StatusCode != http.StatusBadRequest {
 		t.Fatalf("anti-loop request = %d, want 400", rLoop.StatusCode)
@@ -1135,6 +1135,130 @@ func TestPeerDualInstanceEndToEnd(t *testing.T) {
 			t.Fatalf("mat_ via PeerProxy = %d, want 403 or 404", rMatProxy.StatusCode)
 		}
 		rMatProxy.Body.Close()
+
+		// Private project isolation across PeerProxy, Asset Proxy, and mat_ Agent Context Gateway.
+		t.Run("PrivateProjectIsolation", func(t *testing.T) {
+			rCreatePrivProj := peerTestRequest(t, http.MethodPost, hostSrv.URL+"/api/projects", hostOwnerJWT,
+				map[string]string{"X-Workspace-Slug": sharedWS.Slug}, map[string]any{
+					"title":      "Host Secret Project",
+					"visibility": "private",
+				})
+			if rCreatePrivProj.StatusCode != http.StatusCreated {
+				b, _ := io.ReadAll(rCreatePrivProj.Body)
+				t.Fatalf("create private project = %d: %s", rCreatePrivProj.StatusCode, b)
+			}
+			var privProj struct {
+				ID string `json:"id"`
+			}
+			_ = json.NewDecoder(rCreatePrivProj.Body).Decode(&privProj)
+			rCreatePrivProj.Body.Close()
+
+			rCreatePrivIssue := peerTestRequest(t, http.MethodPost, hostSrv.URL+"/api/issues", hostOwnerJWT,
+				map[string]string{"X-Workspace-Slug": sharedWS.Slug}, map[string]any{
+					"title":      "Secret Project Issue",
+					"project_id": privProj.ID,
+					"status":     "todo",
+				})
+			if rCreatePrivIssue.StatusCode != http.StatusCreated {
+				b, _ := io.ReadAll(rCreatePrivIssue.Body)
+				t.Fatalf("create private project issue = %d: %s", rCreatePrivIssue.StatusCode, b)
+			}
+			var privIssue struct {
+				ID string `json:"id"`
+			}
+			_ = json.NewDecoder(rCreatePrivIssue.Body).Decode(&privIssue)
+			rCreatePrivIssue.Body.Close()
+
+			rCreatePrivComment := peerTestRequest(t, http.MethodPost, hostSrv.URL+"/api/issues/"+privIssue.ID+"/comments", hostOwnerJWT,
+				map[string]string{"X-Workspace-Slug": sharedWS.Slug}, map[string]any{
+					"content": "Secret project comment",
+				})
+			if rCreatePrivComment.StatusCode != http.StatusCreated {
+				b, _ := io.ReadAll(rCreatePrivComment.Body)
+				t.Fatalf("create private project comment = %d: %s", rCreatePrivComment.StatusCode, b)
+			}
+			rCreatePrivComment.Body.Close()
+
+			privProjAttKey := "workspaces/" + util.UUIDToString(sharedWS.ID) + "/att-private-proj.png"
+			privProjAttBytes := []byte("\x89PNG\r\n\x1a\nPRIVATE-PROJECT-ASSET")
+			_, _ = hostStorage.Upload(ctx, privProjAttKey, privProjAttBytes, "image/png", "secret-proj.png")
+			privProjAtt, err := queries.CreateAttachment(ctx, db.CreateAttachmentParams{
+				ID:           dbid.NewV7(),
+				WorkspaceID:  sharedWS.ID,
+				IssueID:      util.MustParseUUID(privIssue.ID),
+				UploaderType: "member",
+				UploaderID:   hostOwner.ID,
+				Filename:     "secret-proj.png",
+				Url:          "https://stub.local/" + privProjAttKey,
+				ContentType:  "image/png",
+				SizeBytes:    int64(len(privProjAttBytes)),
+			})
+			if err != nil {
+				t.Fatalf("CreateAttachment privProjAtt: %v", err)
+			}
+			privAttProxyPath := "/api/peer/mounts/" + mount.ID + "/assets/api/attachments/" + util.UUIDToString(privProjAtt.ID) + "/download"
+
+			// Outsider guestUser (workspace member, not in private project) sees 404 everywhere.
+			for _, tc := range []struct {
+				name  string
+				url   string
+				token string
+				hdrs  map[string]string
+			}{
+				{"PeerProxy/project", guestSrv.URL + "/api/projects/" + privProj.ID, guestJWT, map[string]string{"X-Workspace-Slug": mount.LocalSlug}},
+				{"PeerProxy/issue", guestSrv.URL + "/api/issues/" + privIssue.ID, guestJWT, map[string]string{"X-Workspace-Slug": mount.LocalSlug}},
+				{"PeerProxy/comments", guestSrv.URL + "/api/issues/" + privIssue.ID + "/comments", guestJWT, map[string]string{"X-Workspace-Slug": mount.LocalSlug}},
+				{"PeerAsset/attachment", guestSrv.URL + privAttProxyPath, guestJWT, nil},
+				{"PeerContext/project", guestSrv.URL + "/api/peer/context/" + mount.LocalSlug + "/projects/" + privProj.ID, matToken, nil},
+				{"PeerContext/issue", guestSrv.URL + "/api/peer/context/" + mount.LocalSlug + "/issues/" + privIssue.ID, matToken, nil},
+				{"PeerContext/comments", guestSrv.URL + "/api/peer/context/" + mount.LocalSlug + "/issues/" + privIssue.ID + "/comments", matToken, nil},
+			} {
+				r := peerTestRequest(t, http.MethodGet, tc.url, tc.token, tc.hdrs, nil)
+				bodyBytes, _ := io.ReadAll(r.Body)
+				r.Body.Close()
+				if r.StatusCode != http.StatusNotFound {
+					t.Fatalf("%s for non-member of private project = %d (%s), want 404", tc.name, r.StatusCode, strings.TrimSpace(string(bodyBytes)))
+				}
+			}
+
+			// List endpoints over /api/peer/context must also omit private projects and their issues.
+			rListProj := peerTestRequest(t, http.MethodGet, guestSrv.URL+"/api/peer/context/"+mount.LocalSlug+"/projects", matToken, nil, nil)
+			listProjBody, _ := io.ReadAll(rListProj.Body)
+			rListProj.Body.Close()
+			if rListProj.StatusCode != http.StatusOK || strings.Contains(string(listProjBody), privProj.ID) {
+				t.Fatalf("peer context list projects leaked private project: status=%d body=%s", rListProj.StatusCode, listProjBody)
+			}
+			rListIss := peerTestRequest(t, http.MethodGet, guestSrv.URL+"/api/peer/context/"+mount.LocalSlug+"/issues", matToken, nil, nil)
+			listIssBody, _ := io.ReadAll(rListIss.Body)
+			rListIss.Body.Close()
+			if rListIss.StatusCode != http.StatusOK || strings.Contains(string(listIssBody), privIssue.ID) {
+				t.Fatalf("peer context list issues leaked private issue: status=%d body=%s", rListIss.StatusCode, listIssBody)
+			}
+
+			// Control: once guestUser is added to the private project on Host A, all endpoints succeed.
+			if _, err := testPool.Exec(ctx, `
+				INSERT INTO project_member (workspace_id, project_id, user_id)
+				VALUES ($1, $2, $3)
+			`, sharedWS.ID, util.MustParseUUID(privProj.ID), guestUser.ID); err != nil {
+				t.Fatalf("insert project_member for guestUser: %v", err)
+			}
+			rAttOK := peerTestRequest(t, http.MethodGet, guestSrv.URL+privAttProxyPath, guestJWT, nil, nil)
+			attOKBytes, _ := io.ReadAll(rAttOK.Body)
+			rAttOK.Body.Close()
+			if rAttOK.StatusCode != http.StatusOK || !bytes.Equal(attOKBytes, privProjAttBytes) {
+				t.Fatalf("PeerAsset after joining private project = %d len=%d, want 200 exact bytes", rAttOK.StatusCode, len(attOKBytes))
+			}
+			rCtxProjOK := peerTestRequest(t, http.MethodGet, guestSrv.URL+"/api/peer/context/"+mount.LocalSlug+"/projects/"+privProj.ID, matToken, nil, nil)
+			rCtxProjOK.Body.Close()
+			if rCtxProjOK.StatusCode != http.StatusOK {
+				t.Fatalf("PeerContext/project after joining private project = %d, want 200", rCtxProjOK.StatusCode)
+			}
+			rCtxIssOK := peerTestRequest(t, http.MethodGet, guestSrv.URL+"/api/peer/context/"+mount.LocalSlug+"/issues/"+privIssue.ID, matToken, nil, nil)
+			rCtxIssOK.Body.Close()
+			if rCtxIssOK.StatusCode != http.StatusOK {
+				t.Fatalf("PeerContext/issue after joining private project = %d, want 200", rCtxIssOK.StatusCode)
+			}
+		})
 	})
 
 	// Also verify ClaimTask populates PeerWorkspaces ONLY when task originator == runtime owner (P0-4).
