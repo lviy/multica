@@ -50,7 +50,7 @@ export function PeerMountsDialog({
   const [pairingCode, setPairingCode] = useState("");
   const [localSlug, setLocalSlug] = useState("");
   const [allowAgentRead, setAllowAgentRead] = useState(false);
-  const mountsQuery = useQuery(peerMountListOptions());
+  const mountsQuery = useQuery({ ...peerMountListOptions(), enabled: open });
   const connect = useConnectPeerMount();
   const update = useUpdatePeerMount();
   const disconnect = useDisconnectPeerMount();

@@ -5291,7 +5291,7 @@ export const EMPTY_PEER_INVITE: PeerInvite = {
   created_at: "",
 };
 
-export const PeerGrantSchema = z.object({
+const PeerGrantSchema = z.object({
   id: z.string().catch(""),
   workspace_id: z.string().catch(""),
   user_id: z.string().catch(""),

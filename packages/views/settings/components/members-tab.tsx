@@ -1374,7 +1374,7 @@ export function MembersTab() {
       </section>
 
       {canManageWorkspace && workspace && !workspace.is_peer ? (
-        <PeerSharingSection workspaceId={workspace.id} />
+        <PeerSharingSection key={workspace.id} workspaceId={workspace.id} />
       ) : null}
 
       <Dialog
