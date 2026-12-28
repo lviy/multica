@@ -1530,7 +1530,7 @@ func (h *Handler) CanManageAgent(ctx context.Context, workspaceID, agentID, user
 	if err != nil || agent.WorkspaceID != workspaceID || agent.ArchivedAt.Valid {
 		return false
 	}
-	member, err := h.Queries.GetMemberByUserAndWorkspace(ctx, db.GetMemberByUserAndWorkspaceParams{UserID: userID, WorkspaceID: workspaceID})
+	member, err := h.getWorkspaceMember(ctx, uuidToString(userID), uuidToString(workspaceID))
 	if err != nil || !roleAllowed(member.Role, "owner", "admin", "member") {
 		return false
 	}

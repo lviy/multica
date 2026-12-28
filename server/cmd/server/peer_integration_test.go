@@ -549,6 +549,147 @@ func TestPeerDualInstanceEndToEnd(t *testing.T) {
 		}
 		rAdminWrite.Body.Close()
 
+		// P0-2 (Round 2): Verify ctx-scoped peer role cap closes direct
+		// getWorkspaceMember / service / handler admin-bypass paths when an
+		// existing owner holds a role="member" mpt_.
+		var guestHostRTID, guestPrivAgentID string
+		if err := testPool.QueryRow(ctx, `
+			INSERT INTO agent_runtime (workspace_id, name, runtime_mode, provider, status, device_info, metadata, owner_id)
+			VALUES ($1, 'host-guest-rt', 'local', 'codex', 'online', 'test', '{}', $2)
+			RETURNING id::text
+		`, sharedWS.ID, guestUser.ID).Scan(&guestHostRTID); err != nil {
+			t.Fatalf("insert guest host runtime: %v", err)
+		}
+		if err := testPool.QueryRow(ctx, `
+			INSERT INTO agent (workspace_id, name, runtime_mode, runtime_id, owner_id, permission_mode)
+			VALUES ($1, 'guest-private-agent', 'local', $2, $3, 'private')
+			RETURNING id::text
+		`, sharedWS.ID, guestHostRTID, guestUser.ID).Scan(&guestPrivAgentID); err != nil {
+			t.Fatalf("insert guest private agent: %v", err)
+		}
+
+		// 1) Private agent of another member: real owner sees 200, member-capped mpt_ gets 403.
+		rPrivAgentOwner := peerTestRequest(t, http.MethodGet, hostSrv.URL+"/api/agents/"+guestPrivAgentID, hostOwnerJWT,
+			map[string]string{"X-Workspace-Slug": sharedWS.Slug}, nil)
+		if rPrivAgentOwner.StatusCode != http.StatusOK {
+			b, _ := io.ReadAll(rPrivAgentOwner.Body)
+			t.Fatalf("real owner GET private agent = %d: %s", rPrivAgentOwner.StatusCode, b)
+		}
+		rPrivAgentOwner.Body.Close()
+
+		rPrivAgentPeer := peerTestRequest(t, http.MethodGet, hostSrv.URL+"/api/agents/"+guestPrivAgentID, ownerRed.PeerToken,
+			map[string]string{"X-Workspace-Slug": sharedWS.Slug}, nil)
+		if rPrivAgentPeer.StatusCode != http.StatusForbidden {
+			t.Fatalf("owner with member mpt_ GET other member's private agent = %d, want 403", rPrivAgentPeer.StatusCode)
+		}
+		rPrivAgentPeer.Body.Close()
+
+		// 2) Autopilot webhook secret redaction: guestUser creates an autopilot
+		// with a webhook trigger; real owner sees can_write=true + webhook_token,
+		// while owner with member-capped mpt_ sees can_write=false + redacted secret.
+		rCreateAP := peerTestRequest(t, http.MethodPost, hostSrv.URL+"/api/autopilots", guestJWT,
+			map[string]string{"X-Workspace-Slug": sharedWS.Slug}, map[string]any{
+				"title":          "Guest Webhook Autopilot",
+				"assignee_id":    guestPrivAgentID,
+				"execution_mode": "run_only",
+			})
+		if rCreateAP.StatusCode != http.StatusCreated {
+			b, _ := io.ReadAll(rCreateAP.Body)
+			t.Fatalf("create guest autopilot = %d: %s", rCreateAP.StatusCode, b)
+		}
+		var createdAP struct {
+			ID string `json:"id"`
+		}
+		_ = json.NewDecoder(rCreateAP.Body).Decode(&createdAP)
+		rCreateAP.Body.Close()
+		if createdAP.ID == "" {
+			t.Fatal("create guest autopilot returned empty id")
+		}
+
+		rCreateTrig := peerTestRequest(t, http.MethodPost, hostSrv.URL+"/api/autopilots/"+createdAP.ID+"/triggers", guestJWT,
+			map[string]string{"X-Workspace-Slug": sharedWS.Slug}, map[string]any{
+				"kind": "webhook",
+			})
+		if rCreateTrig.StatusCode != http.StatusCreated {
+			b, _ := io.ReadAll(rCreateTrig.Body)
+			t.Fatalf("create webhook trigger = %d: %s", rCreateTrig.StatusCode, b)
+		}
+		rCreateTrig.Body.Close()
+
+		type autopilotGetView struct {
+			Autopilot struct {
+				CanWrite bool `json:"can_write"`
+			} `json:"autopilot"`
+			Triggers []struct {
+				WebhookToken *string `json:"webhook_token"`
+				WebhookPath  *string `json:"webhook_path"`
+				WebhookURL   *string `json:"webhook_url"`
+			} `json:"triggers"`
+		}
+		rAPOwner := peerTestRequest(t, http.MethodGet, hostSrv.URL+"/api/autopilots/"+createdAP.ID, hostOwnerJWT,
+			map[string]string{"X-Workspace-Slug": sharedWS.Slug}, nil)
+		var apOwnerView autopilotGetView
+		_ = json.NewDecoder(rAPOwner.Body).Decode(&apOwnerView)
+		rAPOwner.Body.Close()
+		if !apOwnerView.Autopilot.CanWrite || len(apOwnerView.Triggers) != 1 || apOwnerView.Triggers[0].WebhookToken == nil || *apOwnerView.Triggers[0].WebhookToken == "" {
+			t.Fatalf("real owner should see autopilot webhook token, got %+v", apOwnerView)
+		}
+
+		rAPPeer := peerTestRequest(t, http.MethodGet, hostSrv.URL+"/api/autopilots/"+createdAP.ID, ownerRed.PeerToken,
+			map[string]string{"X-Workspace-Slug": sharedWS.Slug}, nil)
+		if rAPPeer.StatusCode != http.StatusOK {
+			b, _ := io.ReadAll(rAPPeer.Body)
+			t.Fatalf("member-capped mpt_ GET autopilot = %d: %s", rAPPeer.StatusCode, b)
+		}
+		var apPeerView autopilotGetView
+		_ = json.NewDecoder(rAPPeer.Body).Decode(&apPeerView)
+		rAPPeer.Body.Close()
+		if apPeerView.Autopilot.CanWrite || len(apPeerView.Triggers) != 1 ||
+			apPeerView.Triggers[0].WebhookToken != nil || apPeerView.Triggers[0].WebhookPath != nil || apPeerView.Triggers[0].WebhookURL != nil {
+			t.Fatalf("member-capped mpt_ leaked autopilot write/webhook secret: %+v", apPeerView)
+		}
+
+		// 3) Workspace system wakeup default update -> 403 for member-capped mpt_.
+		rSysWake := peerTestRequest(t, http.MethodPut, hostSrv.URL+"/api/system-wakeups/child_done", ownerRed.PeerToken,
+			map[string]string{"X-Workspace-Slug": sharedWS.Slug}, map[string]any{
+				"enabled": false,
+			})
+		if rSysWake.StatusCode != http.StatusForbidden {
+			t.Fatalf("owner with member mpt_ PUT /api/system-wakeups/child_done = %d, want 403", rSysWake.StatusCode)
+		}
+		rSysWake.Body.Close()
+
+		// 4) Other member's shared saved issue view -> PATCH returns 403 for member-capped mpt_.
+		rCreateView := peerTestRequest(t, http.MethodPost, hostSrv.URL+"/api/issue-views", guestJWT,
+			map[string]string{"X-Workspace-Slug": sharedWS.Slug}, map[string]any{
+				"name":               "Guest Shared View",
+				"scope_type":         "workspace",
+				"visibility":         "workspace",
+				"definition_version": 1,
+				"query":              map[string]any{},
+				"display":            map[string]any{},
+			})
+		if rCreateView.StatusCode != http.StatusCreated {
+			b, _ := io.ReadAll(rCreateView.Body)
+			t.Fatalf("create guest shared view = %d: %s", rCreateView.StatusCode, b)
+		}
+		var createdView struct {
+			ID       string `json:"id"`
+			Revision int32  `json:"revision"`
+		}
+		_ = json.NewDecoder(rCreateView.Body).Decode(&createdView)
+		rCreateView.Body.Close()
+
+		rPatchView := peerTestRequest(t, http.MethodPatch, hostSrv.URL+"/api/issue-views/"+createdView.ID, ownerRed.PeerToken,
+			map[string]string{"X-Workspace-Slug": sharedWS.Slug}, map[string]any{
+				"name":              "Hijacked View",
+				"expected_revision": createdView.Revision,
+			})
+		if rPatchView.StatusCode != http.StatusForbidden {
+			t.Fatalf("owner with member mpt_ PATCH other member's shared issue view = %d, want 403", rPatchView.StatusCode)
+		}
+		rPatchView.Body.Close()
+
 		// Warm MembershipCache for guestUser on sharedWS, then test guest-capped mpt_.
 		rGuestInv := peerTestRequest(t, http.MethodPost, hostSrv.URL+"/api/workspaces/"+util.UUIDToString(sharedWS.ID)+"/peer/invites", hostOwnerJWT, nil, map[string]any{
 			"invitee_email": guestUser.Email,
@@ -1054,11 +1195,20 @@ func TestPeerDualInstanceEndToEnd(t *testing.T) {
 			t.Fatalf("other-originator task must not receive owner PeerWorkspaces, got %+v", claimedOther.Task.PeerWorkspaces)
 		}
 
-		// Second: task originated by the runtime owner receives PeerWorkspaces.
+		// Second: task originated by the runtime owner (on a distinct issue so
+		// idx_one_pending_task_per_issue_agent_thread stays satisfied) receives PeerWorkspaces.
+		var localIssueID2 string
+		if err := testPool.QueryRow(ctx, `
+			INSERT INTO issue (workspace_id, title, status, priority, creator_type, creator_id, number)
+			VALUES ($1, 'Claim Peer Brief Issue 2', 'todo', 'medium', 'member', $2, 3)
+			RETURNING id::text
+		`, guestLocalWS.ID, guestUser.ID).Scan(&localIssueID2); err != nil {
+			t.Fatalf("insert claim issue 2: %v", err)
+		}
 		if _, err := testPool.Exec(ctx, `
 			INSERT INTO agent_task_queue (agent_id, runtime_id, issue_id, status, priority, originator_user_id, accountable_user_id, originator_source)
 			VALUES ($1, $2, $3, 'queued', 0, $4, $4, 'member')
-		`, agID, rtID, localIssueID, guestUser.ID); err != nil {
+		`, agID, rtID, localIssueID2, guestUser.ID); err != nil {
 			t.Fatalf("insert owner-originator queued task: %v", err)
 		}
 		rClaim := peerTestRequest(t, http.MethodPost, guestSrv.URL+"/api/daemon/runtimes/"+rtID+"/tasks/claim", rawPAT, nil, map[string]any{})

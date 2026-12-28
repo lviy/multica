@@ -10,6 +10,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/multica-ai/multica/server/internal/auth"
 	"github.com/multica-ai/multica/server/internal/util"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 	"github.com/multica-ai/multica/server/pkg/dbid"
@@ -33,6 +34,7 @@ func lockManagedWakeup(ctx context.Context, tx pgx.Tx, q *db.Queries, issueID, i
 	if err != nil {
 		return issue, db.IssueWakeup{}, ErrWakeupForbidden
 	}
+	membership.Role = auth.CapPeerMemberRole(ctx, util.UUIDToString(member), membership.Role)
 	w, err := q.LockIssueWakeup(ctx, id)
 	if err != nil {
 		return issue, w, err

@@ -113,7 +113,6 @@ func Auth(queries *db.Queries, patCache *auth.PATCache, cloudPAT *auth.CloudPATV
 			// to convince a downstream handler that its request came
 			// from a non-task-token path.
 			r.Header.Del("X-Actor-Source")
-			r.Header.Del("X-Peer-Grant-Role")
 
 			// Agent identity is server-set for exactly the same reason,
 			// and the rest of the codebase already assumes it (see
@@ -231,7 +230,7 @@ func Auth(queries *db.Queries, patCache *auth.PATCache, cloudPAT *auth.CloudPATV
 				r.Header.Set("X-User-ID", userID)
 				r.Header.Set("X-Workspace-ID", boundWorkspaceID)
 				r.Header.Set("X-Actor-Source", "peer_token")
-				r.Header.Set("X-Peer-Grant-Role", grant.Role)
+				r = r.WithContext(auth.WithPeerRoleCap(r.Context(), userID, grant.Role))
 
 				if shouldTouchPeerGrantLastUsed(uuidToString(grant.ID), time.Now()) {
 					grantID := grant.ID

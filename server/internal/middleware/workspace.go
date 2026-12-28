@@ -6,6 +6,7 @@ import (
 	"net/http"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/multica-ai/multica/server/internal/auth"
 	"github.com/multica-ai/multica/server/internal/util"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 )
@@ -65,29 +66,6 @@ var errWorkspaceNotFound = errors.New("workspace not found")
 // identifier" (400) from "invalid slug" (404) should use the middleware's
 // internal resolver instead — this helper collapses both cases to "" for
 // simpler handler-level checks.
-// CapPeerMemberRole caps a workspace member's effective role to the upper bound
-// granted by an mpt_ peer token (min(dbRole, grantRole)). It never elevates a
-// user's database role:
-//   - grantRole == "guest"  -> always "guest"
-//   - grantRole == "member" -> caps "owner"/"admin" to "member"; keeps "guest"
-//   - any unknown grantRole -> fail-closed to "guest"
-//
-// For non-peer_token requests, dbRole is returned unchanged.
-func CapPeerMemberRole(r *http.Request, dbRole string) string {
-	if r == nil || r.Header.Get("X-Actor-Source") != "peer_token" {
-		return dbRole
-	}
-	switch r.Header.Get("X-Peer-Grant-Role") {
-	case "member":
-		if dbRole == "owner" || dbRole == "admin" {
-			return "member"
-		}
-		return dbRole
-	default:
-		return "guest"
-	}
-}
-
 func isWorkspaceBoundActor(r *http.Request) bool {
 	switch r.Header.Get("X-Actor-Source") {
 	case "task_token", "peer_token":
@@ -279,7 +257,7 @@ func buildMiddleware(queries *db.Queries, resolve workspaceResolver, roles []str
 				writeError(w, http.StatusNotFound, "workspace not found")
 				return
 			}
-			member.Role = CapPeerMemberRole(r, member.Role)
+			member.Role = auth.CapPeerMemberRole(r.Context(), userID, member.Role)
 			if member.Role == "guest" && !GuestMayRequest(r) {
 				RefuseGuest(w, r)
 				return

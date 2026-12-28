@@ -182,10 +182,9 @@ var strippedRequestHeaders = map[string]struct{}{
 	"X-User-Id":         {},
 	"X-User-Email":      {},
 	"X-Actor-Source":    {},
-	"X-Agent-Id":        {},
-	"X-Task-Id":         {},
-	"X-Peer-Grant-Role": {},
-	"Accept-Encoding":   {},
+	"X-Agent-Id":      {},
+	"X-Task-Id":       {},
+	"Accept-Encoding": {},
 	"Host":              {},
 }
 

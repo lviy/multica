@@ -1063,10 +1063,15 @@ func (h *Handler) getWorkspaceMember(ctx context.Context, userID, workspaceID st
 	if err != nil {
 		return db.Member{}, err
 	}
-	return h.Queries.GetMemberByUserAndWorkspace(ctx, db.GetMemberByUserAndWorkspaceParams{
+	member, err := h.Queries.GetMemberByUserAndWorkspace(ctx, db.GetMemberByUserAndWorkspaceParams{
 		UserID:      userUUID,
 		WorkspaceID: wsUUID,
 	})
+	if err != nil {
+		return db.Member{}, err
+	}
+	member.Role = auth.CapPeerMemberRole(ctx, userID, member.Role)
+	return member, nil
 }
 
 func (h *Handler) requireWorkspaceMember(w http.ResponseWriter, r *http.Request, workspaceID, notFoundMsg string) (db.Member, bool) {
@@ -1088,7 +1093,6 @@ func (h *Handler) requireWorkspaceMember(w http.ResponseWriter, r *http.Request,
 		writeError(w, http.StatusNotFound, notFoundMsg)
 		return db.Member{}, false
 	}
-	member.Role = middleware.CapPeerMemberRole(r, member.Role)
 	if projectaccess.IsGuestRole(member.Role) && !middleware.GuestMayRequest(r) {
 		middleware.RefuseGuest(w, r)
 		return db.Member{}, false
