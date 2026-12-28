@@ -38,6 +38,25 @@ describe("ApiClient schema fallback", () => {
       await expect(client.setWorkspacePinned("ws-1", true)).resolves.toEqual({ pinned_at: null });
       expect(vi.mocked(fetch).mock.calls[0]?.[1]).toMatchObject({ method: "PUT", body: JSON.stringify({ pinned: true }) });
     });
+
+    it("preserves optional peer workspace metadata", async () => {
+      const ws = {
+        id: "remote-id",
+        name: "Remote Lab",
+        slug: "remote-lab",
+        created_at: "2026-01-01",
+        is_peer: true,
+        peer_mount_id: "mount-1",
+        peer_origin: "https://host.example",
+        peer_role: "member",
+        peer_access_mode: "read_only",
+        peer_status: "connected",
+        allow_agent_read: true,
+      };
+      stubFetchJson([ws]);
+      const result = await new ApiClient("https://api.example.test").listWorkspaces();
+      expect(result[0]).toMatchObject(ws);
+    });
   });
 
   describe("GitHub repository import", () => {

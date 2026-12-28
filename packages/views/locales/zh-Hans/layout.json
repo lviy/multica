@@ -123,7 +123,48 @@
     "reset_order": "恢复默认顺序",
     "copy_workspace_link": "复制工作区链接",
     "workspace_meta_other": "{{slug}} · {{count}} 位成员",
-    "docs": "知识库"
+    "docs": "知识库",
+    "peer": {
+      "badge": "P2P",
+      "connect_entry": "连接远端 Lab",
+      "title": "远端 Lab",
+      "description": "挂载另一个 Multica 实例中的 Lab，无需复制其中的数据。",
+      "connect_tab": "连接新的 Lab",
+      "connected_tab": "已连接的 Lab",
+      "pairing_code_label": "配对码",
+      "pairing_code_placeholder": "mpeer1_...",
+      "local_slug_label": "本地 slug（可选）",
+      "local_slug_placeholder": "默认使用远端 slug",
+      "allow_agent_read_label": "允许本地智能体读取只读上下文",
+      "allow_agent_read_description": "此实例上的智能体可通过本地只读网关读取远端 Lab，不会获得远端凭证。",
+      "connect": "连接",
+      "connecting": "连接中...",
+      "connected_success": "已连接到 {{name}}",
+      "connect_failed": "连接远端 Lab 失败",
+      "connected_empty": "尚未连接远端 Lab。",
+      "loading": "正在加载远端 Lab...",
+      "load_failed": "加载远端 Lab 失败",
+      "retry": "重试",
+      "agent_read_toggle": "允许本地智能体读取",
+      "agent_read_toggle_for": "允许本地智能体读取 {{name}}",
+      "update_failed": "更新远端 Lab 设置失败",
+      "disconnect": "断开连接",
+      "disconnected_success": "已断开与 {{name}} 的连接",
+      "disconnect_failed": "断开远端 Lab 失败",
+      "status": {
+        "connected": "已连接",
+        "revoked": "已吊销",
+        "unreachable": "无法连接"
+      },
+      "role": {
+        "member": "成员",
+        "guest": "访客"
+      },
+      "access": {
+        "read_write": "可读写",
+        "read_only": "只读"
+      }
+    }
   },
   "bottom_bar": {
     "label": "状态栏",

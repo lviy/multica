@@ -97,6 +97,7 @@ vi.mock("../../navigation", () => ({
   },
 }));
 vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
+vi.mock("./peer-sharing-section", () => ({ PeerSharingSection: () => null }));
 
 import { toast } from "sonner";
 import { ApiError } from "@multica/core/api";

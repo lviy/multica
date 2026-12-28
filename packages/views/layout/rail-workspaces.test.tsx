@@ -4,7 +4,15 @@ import { beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 import { renderWithI18n } from "../test/i18n";
 import { RailWorkspaces } from "./rail-workspaces";
 
-type Ws = { id: string; name: string; slug: string; avatar_url: string | null; pinned_at?: string | null };
+type Ws = {
+  id: string;
+  name: string;
+  slug: string;
+  avatar_url: string | null;
+  pinned_at?: string | null;
+  is_peer?: boolean;
+  peer_status?: "connected" | "revoked" | "unreachable";
+};
 
 const state = vi.hoisted(() => ({
   workspaces: [] as Ws[],
@@ -18,6 +26,9 @@ const state = vi.hoisted(() => ({
 
 vi.mock("@multica/core/workspace/mutations", () => ({
   useSetWorkspacePinned: () => ({ mutate: state.setPinned }),
+}));
+vi.mock("./peer-mounts-dialog", () => ({
+  PeerMountsDialog: ({ open }: { open: boolean }) => open ? <div data-testid="peer-mounts-dialog" /> : null,
 }));
 
 vi.mock("@multica/core/config", () => ({
@@ -100,7 +111,7 @@ describe("RailWorkspaces", () => {
     expect(screen.queryAllByRole("link")).toHaveLength(0);
 
     const menu = await openMenu();
-    const items = within(menu).getAllByRole("menuitem").filter((el) => el.getAttribute("href") !== "/workspaces/new");
+    const items = within(menu).getAllByRole("menuitem").filter((el) => el.getAttribute("href")?.endsWith("/issues"));
     expect(items.map((el) => el.textContent?.slice(1))).toEqual(["WS 2", "WS 3", "WS 4", "WS 5", "WS 6", "Active WS"]);
     expect(within(menu).getByRole("menuitem", { name: /Active WS$/ })).toHaveAttribute("aria-current", "page");
     expect(within(menu).getByRole("menuitem", { name: /WS 3$/ })).toHaveAttribute("href", "/ws3/issues");
@@ -188,6 +199,18 @@ describe("RailWorkspaces", () => {
     state.workspaceCreationDisabled = true;
     renderWithI18n(<RailWorkspaces />);
     expect(within(await openMenu()).queryByRole("menuitem", { name: "Create workspace" })).toBeNull();
+  });
+
+  it("marks peer workspaces and opens the remote Lab manager", async () => {
+    state.workspaces = [ws(1), { ...ws(2), is_peer: true, peer_status: "revoked" }];
+    renderWithI18n(<RailWorkspaces />);
+    const menu = await openMenu();
+    const peerRow = within(menu).getByRole("menuitem", { name: /WS 2/ });
+    expect(within(peerRow).getByText("P2P")).toBeInTheDocument();
+    expect(within(peerRow).getByText("Revoked")).toBeInTheDocument();
+
+    fireEvent.click(within(menu).getByRole("menuitem", { name: "Connect remote Lab" }));
+    expect(await screen.findByTestId("peer-mounts-dialog")).toBeInTheDocument();
   });
 
   describe("new windows", () => {

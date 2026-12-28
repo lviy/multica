@@ -125,7 +125,48 @@
     "copy_workspace_link": "Copy workspace link",
     "workspace_meta_one": "{{slug}} · {{count}} member",
     "workspace_meta_other": "{{slug}} · {{count}} members",
-    "docs": "Docs"
+    "docs": "Docs",
+    "peer": {
+      "badge": "P2P",
+      "connect_entry": "Connect remote Lab",
+      "title": "Remote Labs",
+      "description": "Mount a Lab from another Multica instance without copying its data.",
+      "connect_tab": "Connect new Lab",
+      "connected_tab": "Connected Labs",
+      "pairing_code_label": "Pairing code",
+      "pairing_code_placeholder": "mpeer1_...",
+      "local_slug_label": "Local slug (optional)",
+      "local_slug_placeholder": "Defaults to the remote slug",
+      "allow_agent_read_label": "Allow local Agent read-only context",
+      "allow_agent_read_description": "Agents on this instance can read this remote Lab through the local read-only gateway. No remote token is shared with them.",
+      "connect": "Connect",
+      "connecting": "Connecting...",
+      "connected_success": "Connected to {{name}}",
+      "connect_failed": "Couldn't connect the remote Lab",
+      "connected_empty": "No remote Labs connected yet.",
+      "loading": "Loading remote Labs...",
+      "load_failed": "Couldn't load remote Labs",
+      "retry": "Retry",
+      "agent_read_toggle": "Allow local Agent reads",
+      "agent_read_toggle_for": "Allow local Agent reads for {{name}}",
+      "update_failed": "Couldn't update the remote Lab setting",
+      "disconnect": "Disconnect",
+      "disconnected_success": "Disconnected from {{name}}",
+      "disconnect_failed": "Couldn't disconnect the remote Lab",
+      "status": {
+        "connected": "Connected",
+        "revoked": "Revoked",
+        "unreachable": "Unreachable"
+      },
+      "role": {
+        "member": "Member",
+        "guest": "Guest"
+      },
+      "access": {
+        "read_write": "Read & write",
+        "read_only": "Read only"
+      }
+    }
   },
   "bottom_bar": {
     "label": "Status bar",

@@ -23,6 +23,16 @@ type RepoContextForEnv struct {
 	Ref         string // optional default checkout ref for this task
 }
 
+// PeerWorkspaceForEnv describes a remote Lab whose owner explicitly enabled
+// read-only Agent context access. It contains display metadata only; remote
+// credentials never cross the server-to-daemon boundary.
+type PeerWorkspaceForEnv struct {
+	Slug        string
+	Name        string
+	Description string
+	Origin      string
+}
+
 // ProjectResourceForEnv describes a single resource attached to the issue's
 // project. The resource_ref payload is type-specific JSON; the agent reads
 // resources.json on disk for the full structure. This struct only carries
@@ -214,6 +224,9 @@ type TaskContextForEnv struct {
 	// non-empty so every agent in the workspace sees the same shared context,
 	// regardless of issue / chat / autopilot / quick-create.
 	WorkspaceContext string
+	// PeerWorkspaces lists remote Labs explicitly shared with this task owner
+	// for read-only Agent context. Empty leaves the runtime brief unchanged.
+	PeerWorkspaces []PeerWorkspaceForEnv
 	// IssueStatuses is the workspace's active CUSTOM status catalog from the
 	// claim payload (MUL-6460), in catalog order. Rendered into the brief's
 	// status-command line so agents can see and use statuses beyond the seven
