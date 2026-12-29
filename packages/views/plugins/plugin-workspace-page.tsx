@@ -61,14 +61,16 @@ export function resolvePluginSurfaceIcon(icon?: string): IconComponent {
 
 export function useWorkspacePluginPages(wsId: string | undefined, guest: boolean): PluginWorkspacePageTarget[] {
   const pluginsEnabled = useFeatureEnabled(PLUGINS_V1_FLAG, false);
+  const currentWorkspace = useCurrentWorkspace();
+  const isPeer = currentWorkspace?.id === wsId && currentWorkspace?.is_peer === true;
   const platform = isDesktopShell() ? "desktop" : "web";
   const { data } = useQuery({
     ...pluginInstallationsOptions(wsId ?? ""),
-    enabled: pluginsEnabled && !guest && !!wsId,
+    enabled: pluginsEnabled && !guest && !isPeer && !!wsId,
   });
   return useMemo(
-    () => (pluginsEnabled && !guest ? collectWorkspacePageSurfaces(data?.plugins ?? [], platform) : []),
-    [data, guest, platform, pluginsEnabled],
+    () => (pluginsEnabled && !guest && !isPeer ? collectWorkspacePageSurfaces(data?.plugins ?? [], platform) : []),
+    [data, guest, isPeer, platform, pluginsEnabled],
   );
 }
 
@@ -83,6 +85,7 @@ export function PluginWorkspacePage({
   const pluginsEnabled = useFeatureEnabled(PLUGINS_V1_FLAG, false);
   const workspace = useCurrentWorkspace();
   const wsId = workspace?.id ?? "";
+  const isPeer = workspace?.is_peer === true;
   const isGuest = useIsGuest(wsId || undefined);
   const platform = isDesktopShell() ? "desktop" : "web";
   const p = useWorkspacePaths();
@@ -90,18 +93,18 @@ export function PluginWorkspacePage({
 
   const { data, isPending } = useQuery({
     ...pluginInstallationsOptions(wsId),
-    enabled: pluginsEnabled && !isGuest && wsId.length > 0,
+    enabled: pluginsEnabled && !isGuest && !isPeer && wsId.length > 0,
   });
 
   const target = useMemo(() => {
-    if (!pluginsEnabled || isGuest) return null;
+    if (!pluginsEnabled || isGuest || isPeer) return null;
     const surfaces = collectWorkspacePageSurfaces(data?.plugins ?? [], platform);
     return (
       surfaces.find(
         (entry) => entry.installation.id === installationId && entry.surface.key === surfaceKey,
       ) ?? null
     );
-  }, [data, installationId, isGuest, platform, pluginsEnabled, surfaceKey]);
+  }, [data, installationId, isGuest, isPeer, platform, pluginsEnabled, surfaceKey]);
 
   const handleNavigate = useCallback(
     (issueRef: string) => {
@@ -110,7 +113,7 @@ export function PluginWorkspacePage({
     [p, push],
   );
 
-  if (!pluginsEnabled || isGuest) {
+  if (!pluginsEnabled || isGuest || isPeer) {
     return (
       <div className="flex h-full flex-1 items-center justify-center px-6 text-caption text-muted-foreground">
         {t(($) => $.plugins.surface_unavailable, { name: surfaceKey })}

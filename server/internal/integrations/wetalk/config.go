@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/netip"
 	"net/url"
 	"strings"
 
@@ -151,6 +152,9 @@ func validateConfig(cfg installConfig, apiKey string, requireAllowlist bool) err
 	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
 		return errors.New("wetalk: server_url must be an absolute http/https URL")
 	}
+	if isBlockedWeTalkHost(u.Hostname()) {
+		return errors.New("wetalk: server_url host is not allowed")
+	}
 	if containsBlank(cfg.ProjectIDs) || containsBlank(cfg.DocIDs) {
 		return errors.New("wetalk: project_ids and doc_ids cannot contain blank IDs")
 	}
@@ -179,6 +183,24 @@ func normalizeIDs(ids []string) []string {
 		out[i] = strings.TrimSpace(id)
 	}
 	return out
+}
+
+func isBlockedWeTalkHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(strings.Trim(host, "[]")))
+	if h == "" || h == "metadata.google.internal" || h == "metadata.goog" || h == "instance-data" {
+		return true
+	}
+	if addr, err := netip.ParseAddr(h); err == nil {
+		addr = addr.Unmap()
+		if addr.Is4() {
+			b := addr.As4()
+			return (b[0] == 169 && b[1] == 254) || b == [4]byte{100, 100, 100, 200}
+		}
+		if addr.Is6() && addr.String() == "fd00:ec2::254" {
+			return true
+		}
+	}
+	return false
 }
 
 func containsBlank(values []string) bool {

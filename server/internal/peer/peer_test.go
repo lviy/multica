@@ -276,3 +276,93 @@ func TestRewriteJSONBodyAndWorkspaceOverlay(t *testing.T) {
 		t.Errorf("double-rewrote already-rewritten asset path: %s", desc)
 	}
 }
+
+func TestProxyContextRejectsPrivateDocAndStripsCORS(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Access-Control-Allow-Origin", "https://evil.example")
+		w.Header().Set("Access-Control-Allow-Credentials", "true")
+		if r.URL.Path == "/api/docs/private-1" {
+			_, _ = w.Write([]byte(`{"id":"private-1","title":"Secret","visibility":"private"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"id":"public-1","title":"Shared","visibility":"workspace"}`))
+	}))
+	defer srv.Close()
+
+	target := ProxyTarget{
+		MountID:             "m-1",
+		RemoteServerURL:     srv.URL,
+		RemoteWorkspaceID:   "ws-1",
+		RemoteWorkspaceSlug: "lab",
+		PeerToken:           "mpt_test",
+		RejectPrivateDoc:    true,
+	}
+
+	reqPriv := httptest.NewRequest(http.MethodGet, "/api/peer/context/lab/docs/private-1", nil)
+	recPriv := httptest.NewRecorder()
+	ProxyContextGET(srv.Client(), recPriv, reqPriv, "/api/docs/private-1", "scope=workspace", target)
+	if recPriv.Code != http.StatusNotFound {
+		t.Fatalf("private doc status = %d, want 404 (body=%s)", recPriv.Code, recPriv.Body.String())
+	}
+	if recPriv.Header().Get("Access-Control-Allow-Origin") != "" {
+		t.Fatalf("remote CORS header leaked on private doc rejection: %q", recPriv.Header().Get("Access-Control-Allow-Origin"))
+	}
+
+	reqPub := httptest.NewRequest(http.MethodGet, "/api/peer/context/lab/docs/public-1", nil)
+	recPub := httptest.NewRecorder()
+	ProxyContextGET(srv.Client(), recPub, reqPub, "/api/docs/public-1", "scope=workspace", target)
+	if recPub.Code != http.StatusOK {
+		t.Fatalf("workspace doc status = %d, want 200", recPub.Code)
+	}
+	if recPub.Header().Get("Access-Control-Allow-Origin") != "" || recPub.Header().Get("Access-Control-Allow-Credentials") != "" {
+		t.Fatalf("remote CORS headers leaked: origin=%q creds=%q", recPub.Header().Get("Access-Control-Allow-Origin"), recPub.Header().Get("Access-Control-Allow-Credentials"))
+	}
+}
+
+func TestProxyAssetCrossOrigin401DoesNotRevokeMount(t *testing.T) {
+	s3Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer s3Srv.Close()
+
+	hostSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/attachments/s3/download" {
+			http.Redirect(w, r, s3Srv.URL+"/signed-expired", http.StatusFound)
+			return
+		}
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer hostSrv.Close()
+
+	var statuses []string
+	target := ProxyTarget{
+		MountID:         "m-1",
+		RemoteServerURL: hostSrv.URL,
+		PeerToken:       "mpt_test",
+		Status:          "connected",
+		OnStatus: func(status, _ string) {
+			statuses = append(statuses, status)
+		},
+	}
+
+	// Redirected 401 from external object storage must NOT revoke the mount.
+	rec1 := httptest.NewRecorder()
+	ProxyAsset(hostSrv.Client(), rec1, httptest.NewRequest(http.MethodGet, "/", nil), "api/attachments/s3/download", target)
+	if rec1.Code != http.StatusUnauthorized {
+		t.Fatalf("s3 asset status = %d, want 401", rec1.Code)
+	}
+	if len(statuses) != 0 {
+		t.Fatalf("cross-origin 401 unexpectedly updated mount status: %v", statuses)
+	}
+
+	// Direct same-origin 401 from the peer host MUST mark the mount revoked.
+	rec2 := httptest.NewRecorder()
+	ProxyAsset(hostSrv.Client(), rec2, httptest.NewRequest(http.MethodGet, "/", nil), "api/attachments/direct/download", target)
+	if rec2.Code != http.StatusUnauthorized {
+		t.Fatalf("host asset status = %d, want 401", rec2.Code)
+	}
+	if len(statuses) != 1 || statuses[0] != "revoked" {
+		t.Fatalf("same-origin 401 statuses = %v, want [revoked]", statuses)
+	}
+}

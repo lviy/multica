@@ -260,8 +260,17 @@ func Auth(queries *db.Queries, patCache *auth.PATCache, cfSigner *auth.CloudFron
 				hash := auth.HashToken(tokenString)
 				grant, err := queries.GetActivePeerGrantByTokenHash(r.Context(), hash)
 				if err != nil {
-					slog.Warn("auth: invalid or revoked peer token", "path", r.URL.Path, "error", err)
-					http.Error(w, `{"error":"invalid token"}`, http.StatusUnauthorized)
+					if errors.Is(err, pgx.ErrNoRows) {
+						slog.Warn("auth: invalid or revoked peer token", "path", r.URL.Path, "error", err)
+						http.Error(w, `{"error":"invalid token"}`, http.StatusUnauthorized)
+						return
+					}
+					if r.Context().Err() == context.Canceled && errors.Is(err, context.Canceled) {
+						w.WriteHeader(StatusClientClosedRequest)
+						return
+					}
+					slog.Warn("auth: peer token lookup unavailable", "path", r.URL.Path, "error", err)
+					http.Error(w, `{"error":"peer token lookup unavailable"}`, http.StatusServiceUnavailable)
 					return
 				}
 				userID := uuidToString(grant.UserID)
@@ -282,7 +291,12 @@ func Auth(queries *db.Queries, patCache *auth.PATCache, cfSigner *auth.CloudFron
 				r.Header.Set("X-User-ID", userID)
 				r.Header.Set("X-Workspace-ID", boundWorkspaceID)
 				r.Header.Set("X-Actor-Source", "peer_token")
-				r = r.WithContext(auth.WithPeerRoleCap(r.Context(), userID, grant.Role))
+				ctx := WithPrincipal(r.Context(), Principal{
+					CredentialType: CredentialPeerToken,
+					CredentialRef:  uuidToString(grant.ID),
+					UserID:         userID,
+				})
+				r = r.WithContext(auth.WithPeerRoleCap(ctx, userID, grant.Role))
 
 				if shouldTouchPeerGrantLastUsed(uuidToString(grant.ID), time.Now()) {
 					grantID := grant.ID

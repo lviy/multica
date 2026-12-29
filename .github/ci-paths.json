@@ -57,6 +57,7 @@
     "packages/core/types/inbox.ts",
     ".multica/environments.toml",
     "examples/plugins/**",
+    "plugins/**",
     ".env.example",
     "docker-compose.selfhost.yml",
     "scripts/agent-cli-command-names.txt",

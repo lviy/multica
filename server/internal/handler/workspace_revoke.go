@@ -217,6 +217,17 @@ func (h *Handler) revokeMember(ctx context.Context, workspaceID, userID, memberI
 		return empty, err
 	}
 
+	// peer_grants carries no FK either: revoke active cross-instance peer grants
+	// for this member in the same tx so a re-invited user cannot silently revive
+	// an old remote mpt_ token without fresh pairing.
+	revokedPeerGrantIDs, err := qtx.RevokePeerGrantsByWorkspaceAndUser(ctx, db.RevokePeerGrantsByWorkspaceAndUserParams{
+		WorkspaceID: workspaceID,
+		UserID:      userID,
+	})
+	if err != nil {
+		return empty, err
+	}
+
 	// agent_invocation_target carries member-target grants with NO database FK
 	// (MUL-3963 keeps the new table FK-free, matching the MUL-3515 channel
 	// generalization). Prune this leaving member's grants in the same tx as the
@@ -436,6 +447,11 @@ func (h *Handler) revokeMember(ctx context.Context, workspaceID, userID, memberI
 
 	if err := tx.Commit(ctx); err != nil {
 		return empty, err
+	}
+	if h.Hub != nil {
+		for _, gid := range revokedPeerGrantIDs {
+			h.Hub.DisconnectPeerGrant(uuidToString(gid))
+		}
 	}
 	limitAdmission.record(ctx)
 	// After commit, like publishRevocation: admins are told about what is

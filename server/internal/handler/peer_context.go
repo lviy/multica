@@ -8,6 +8,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5"
+	"github.com/multica-ai/multica/server/internal/middleware"
 	"github.com/multica-ai/multica/server/internal/peer"
 	"github.com/multica-ai/multica/server/internal/util"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
@@ -34,6 +35,10 @@ func (h *Handler) authorizePeerContextActor(w http.ResponseWriter, r *http.Reque
 	}
 	switch r.Header.Get("X-Actor-Source") {
 	case "":
+		if pat, ok := middleware.PersonalAccessTokenFromContext(r.Context()); ok && pat.WorkspaceID != "" {
+			writeError(w, http.StatusForbidden, "workspace-scoped tokens cannot access peer context")
+			return "", false
+		}
 		return userID, true
 	case "task_token":
 		wsUUID, err := util.ParseUUID(r.Header.Get("X-Workspace-ID"))
@@ -202,13 +207,22 @@ func (h *Handler) GetPeerContextProject(w http.ResponseWriter, r *http.Request) 
 	peer.ProxyContextGET(h.peerHTTPClient(), w, r, "/api/projects/"+projectID, r.URL.RawQuery, target)
 }
 
+func forceWorkspaceDocScopeQuery(rawQuery string) string {
+	q, err := url.ParseQuery(rawQuery)
+	if err != nil {
+		q = url.Values{}
+	}
+	q.Set("scope", docScopeWorkspace)
+	return q.Encode()
+}
+
 // ListPeerContextDocs — GET /api/peer/context/{slug}/docs
 func (h *Handler) ListPeerContextDocs(w http.ResponseWriter, r *http.Request) {
 	target, ok := h.resolveAgentReadablePeerTarget(w, r, false)
 	if !ok {
 		return
 	}
-	peer.ProxyContextGET(h.peerHTTPClient(), w, r, "/api/docs", r.URL.RawQuery, target)
+	peer.ProxyContextGET(h.peerHTTPClient(), w, r, "/api/docs", forceWorkspaceDocScopeQuery(r.URL.RawQuery), target)
 }
 
 // SearchPeerContextDocs — GET /api/peer/context/{slug}/docs/search
@@ -217,7 +231,7 @@ func (h *Handler) SearchPeerContextDocs(w http.ResponseWriter, r *http.Request) 
 	if !ok {
 		return
 	}
-	peer.ProxyContextGET(h.peerHTTPClient(), w, r, "/api/docs/search", r.URL.RawQuery, target)
+	peer.ProxyContextGET(h.peerHTTPClient(), w, r, "/api/docs/search", forceWorkspaceDocScopeQuery(r.URL.RawQuery), target)
 }
 
 // GetPeerContextDoc — GET /api/peer/context/{slug}/docs/{docId}
@@ -230,5 +244,6 @@ func (h *Handler) GetPeerContextDoc(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	peer.ProxyContextGET(h.peerHTTPClient(), w, r, "/api/docs/"+docID, r.URL.RawQuery, target)
+	target.RejectPrivateDoc = true
+	peer.ProxyContextGET(h.peerHTTPClient(), w, r, "/api/docs/"+docID, forceWorkspaceDocScopeQuery(r.URL.RawQuery), target)
 }

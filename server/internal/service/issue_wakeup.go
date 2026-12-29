@@ -1615,6 +1615,7 @@ func (s *IssueWakeupService) Restore(ctx context.Context, issueID, id, member pg
 	if err != nil {
 		return out, ErrWakeupForbidden
 	}
+	membership.Role = auth.CapPeerMemberRole(ctx, util.UUIDToString(member), membership.Role)
 	w, err := q.LockIssueWakeup(ctx, id)
 	if err != nil {
 		return out, err

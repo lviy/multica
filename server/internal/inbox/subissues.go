@@ -2,9 +2,11 @@ package inbox
 
 import (
 	"context"
+	"errors"
 	"os"
 	"strings"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/multica-ai/multica/server/internal/util"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
@@ -44,6 +46,9 @@ func suppressSubissueNotification(ctx context.Context, queries subissueQuietRead
 	}
 	issue, err := queries.GetIssue(ctx, params.IssueID)
 	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return false, nil
+		}
 		return false, err
 	}
 	if !issue.ParentIssueID.Valid {

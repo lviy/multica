@@ -4,17 +4,22 @@ import (
 	"context"
 	"testing"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/multica-ai/multica/server/internal/util"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 )
 
 type fakeSubissueReader struct {
-	issue db.Issue
-	subs  []db.IssueSubscriber
+	issue    db.Issue
+	issueErr error
+	subs     []db.IssueSubscriber
 }
 
 func (f fakeSubissueReader) GetIssue(context.Context, pgtype.UUID) (db.Issue, error) {
+	if f.issueErr != nil {
+		return db.Issue{}, f.issueErr
+	}
 	return f.issue, nil
 }
 
@@ -85,4 +90,17 @@ func TestSuppressSubissueNotification(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("deleted issue returns false without error", func(t *testing.T) {
+		t.Setenv("MULTICA_QUIET_SUBISSUE_RECIPIENTS", util.UUIDToString(recipient))
+		quiet, err := suppressSubissueNotification(context.Background(), fakeSubissueReader{issueErr: pgx.ErrNoRows}, db.CreateInboxItemParams{
+			RecipientType: "member",
+			RecipientID:   recipient,
+			IssueID:       issueID,
+			Type:          "new_comment",
+		})
+		if err != nil || quiet {
+			t.Fatalf("got (%v, %v), want (false, nil)", quiet, err)
+		}
+	})
 }

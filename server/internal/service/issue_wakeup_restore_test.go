@@ -8,6 +8,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/multica-ai/multica/server/internal/auth"
 	"github.com/multica-ai/multica/server/internal/testutil"
 	"github.com/multica-ai/multica/server/internal/util"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
@@ -216,6 +217,14 @@ func TestIssueWakeupRestoreOnlyUndoesTheCallersRecentCancel(t *testing.T) {
 		t.Fatal(err)
 	}
 	refuse("a later cancel by someone else", w, creator, w.Revision, ErrWakeupInput)
+
+	// Peer-capped owner (role="member" via mpt_) cannot restore another
+	// member's wakeup even if the owner themselves cancelled it locally.
+	peerCancelled := cancelled(owner)
+	peerCtx := auth.WithPeerRoleCap(ctx, f.UserID, "member")
+	if _, err := s.Restore(peerCtx, issue, peerCancelled.ID, owner, WakeupRestoreInput{Revision: peerCancelled.Revision}); !errors.Is(err, ErrWakeupForbidden) {
+		t.Fatalf("peer-capped restore err = %v, want %v", err, ErrWakeupForbidden)
+	}
 
 	w = cancelled(owner)
 	f.Exec(t, "UPDATE activity_log SET created_at=created_at-interval '11 minutes' WHERE issue_id=$1 AND details->'wakeup'->>'id'=$2", issue, util.UUIDToString(w.ID))

@@ -152,17 +152,18 @@ export function PluginSidebarDock() {
   const pluginsEnabled = useFeatureEnabled(PLUGINS_V1_FLAG, false);
   const workspace = useCurrentWorkspace();
   const wsId = workspace?.id ?? "";
+  const isPeer = workspace?.is_peer === true;
   const isGuest = useIsGuest(wsId || undefined);
   const platform = isDesktopShell() ? "desktop" : "web";
 
   const { data } = useQuery({
     ...pluginInstallationsOptions(wsId),
-    enabled: pluginsEnabled && !isGuest && wsId.length > 0,
+    enabled: pluginsEnabled && !isGuest && !isPeer && wsId.length > 0,
   });
 
   const surfaces = useMemo(
-    () => (pluginsEnabled && !isGuest ? collectSidebarPanelSurfaces(data?.plugins ?? [], platform) : []),
-    [data, isGuest, platform, pluginsEnabled],
+    () => (pluginsEnabled && !isGuest && !isPeer ? collectSidebarPanelSurfaces(data?.plugins ?? [], platform) : []),
+    [data, isGuest, isPeer, platform, pluginsEnabled],
   );
 
   const [state, setState] = useState<SidebarDockState>(readPersistedDockState);
@@ -407,7 +408,7 @@ export function PluginSidebarDock() {
                   onPointerDown={(e) => startVerticalDrag(e, { allowClickToggle: true })}
                   style={{ top: tabTop }}
                   className={cn(
-                    "pointer-events-auto absolute flex flex-col items-center gap-1.5 border border-surface-border bg-surface-raised/95 px-1.5 py-2.5 text-muted-foreground shadow-[var(--floating-shadow)] backdrop-blur-sm transition-[background-color,color,transform] hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/70 cursor-pointer select-none",
+                    "pointer-events-auto absolute flex flex-col items-center gap-1.5 border border-surface-border bg-surface-raised/95 px-1.5 py-2 text-muted-foreground shadow-floating backdrop-blur-sm transition-[background-color,color,transform] hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring cursor-pointer select-none",
                     isRight
                       ? "right-0 rounded-l-lg border-r-0"
                       : "left-0 rounded-r-lg border-l-0",
@@ -444,7 +445,7 @@ export function PluginSidebarDock() {
               visibility: state.open ? "visible" : "hidden",
             }}
             className={cn(
-              "absolute flex flex-col overflow-hidden bg-surface-raised shadow-[var(--floating-shadow)] ring-1 ring-floating-border transition-[opacity,transform] duration-150 ease-out motion-reduce:transition-none",
+              "absolute flex flex-col overflow-hidden bg-surface-raised shadow-floating ring-1 ring-floating-border transition-[opacity,translate] duration-150 ease-ui-out motion-reduce:transition-none",
               isRight ? "right-0 rounded-l-xl" : "left-0 rounded-r-xl",
               state.open
                 ? "pointer-events-auto translate-x-0 opacity-100"
@@ -490,7 +491,7 @@ export function PluginSidebarDock() {
                   aria-label={t(($) => $.plugins.dock_drag)}
                   title={t(($) => $.plugins.dock_drag)}
                   onPointerDown={(e) => startVerticalDrag(e, { allowClickToggle: false })}
-                  className="flex size-5 shrink-0 cursor-ns-resize items-center justify-center rounded text-muted-foreground/70 hover:bg-muted hover:text-foreground"
+                  className="flex size-5 shrink-0 cursor-ns-resize items-center justify-center rounded-sm text-muted-foreground/70 hover:bg-muted hover:text-foreground"
                 >
                   <GripVertical className="size-3.5" />
                 </button>

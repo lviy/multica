@@ -45,6 +45,7 @@ type ProxyTarget struct {
 	PeerToken              string
 	AssetCSP               string
 	RewriteWorkspaceObject bool
+	RejectPrivateDoc       bool
 	OnStatus               func(status, lastErr string)
 }
 
@@ -59,7 +60,9 @@ func NewHTTPClient(timeout time.Duration, followRedirects bool) *http.Client {
 		KeepAlive: 30 * time.Second,
 	}
 	transport := &http.Transport{
-		Proxy:               http.ProxyFromEnvironment,
+		// Deliberately do not honor HTTP(S)_PROXY env vars so every outbound
+		// peer connection passes through safeDialContext's metadata IP checks.
+		Proxy:               nil,
 		MaxIdleConns:        64,
 		IdleConnTimeout:     90 * time.Second,
 		TLSHandshakeTimeout: 10 * time.Second,
@@ -83,13 +86,15 @@ func NewHTTPClient(timeout time.Duration, followRedirects bool) *http.Client {
 			if isBlockedMetadataHost(req.URL.Hostname()) {
 				return errors.New("redirect target host is not allowed")
 			}
-			// Never leak the peer bearer token to a different host (e.g., S3),
-			// and refuse cross-host redirects into loopback / link-local /
-			// unspecified addresses so a compromised peer cannot SSRF local
-			// loopback-only endpoints on the guest instance.
-			if len(via) > 0 && !strings.EqualFold(req.URL.Host, via[0].URL.Host) {
+			// Never leak the peer bearer token across origins or scheme
+			// downgrades (e.g., https -> http or redirect to S3), and refuse
+			// cross-host redirects into loopback / link-local / unspecified
+			// addresses so a compromised peer cannot SSRF local endpoints.
+			if len(via) > 0 && (!strings.EqualFold(req.URL.Scheme, via[0].URL.Scheme) || !strings.EqualFold(req.URL.Host, via[0].URL.Host)) {
 				req.Header.Del("Authorization")
 				req.Header.Del(PeerHopHeader)
+			}
+			if len(via) > 0 && !strings.EqualFold(req.URL.Host, via[0].URL.Host) {
 				if isUnsafeCrossHostRedirectHost(req.Context(), req.URL.Hostname()) {
 					return errors.New("cross-host redirect to loopback or link-local address is not allowed")
 				}
@@ -255,7 +260,12 @@ func ProxyAsset(client *http.Client, w http.ResponseWriter, r *http.Request, ass
 	}
 	defer resp.Body.Close()
 
-	handleUpstreamStatus(target, resp.StatusCode)
+	// Only let 401 from the peer host itself mark the mount revoked. Asset
+	// downloads often 302-redirect to external object storage (e.g., S3), where
+	// an expired presigned URL returns 401 unrelated to the peer grant.
+	if resp.Request == nil || isSameOriginURL(resp.Request.URL, target.RemoteServerURL) {
+		handleUpstreamStatus(target, resp.StatusCode)
+	}
 
 	for _, hdr := range []string{"Content-Type", "Content-Disposition", "Cache-Control", "ETag", "Last-Modified", "Content-Length", "Accept-Ranges", "Content-Range"} {
 		if val := resp.Header.Get(hdr); val != "" {
@@ -359,8 +369,9 @@ func forwardHTTP(client *http.Client, w http.ResponseWriter, r *http.Request, up
 		if _, skip := respConnTokens[strings.ToLower(ck)]; skip {
 			continue
 		}
-		// Never allow a remote host to set cookies on the guest origin.
-		if ck == "Set-Cookie" {
+		// Never allow a remote host to set cookies or override CORS headers on
+		// the guest origin.
+		if ck == "Set-Cookie" || strings.HasPrefix(ck, "Access-Control-Allow-") {
 			continue
 		}
 		for _, v := range vals {
@@ -379,6 +390,15 @@ func forwardHTTP(client *http.Client, w http.ResponseWriter, r *http.Request, up
 		if readErr != nil {
 			writeProxyError(w, http.StatusBadGateway, "failed to read peer response")
 			return
+		}
+		if target.RejectPrivateDoc && resp.StatusCode == http.StatusOK {
+			var docMeta struct {
+				Visibility string `json:"visibility"`
+			}
+			if json.Unmarshal(rawBody, &docMeta) == nil && docMeta.Visibility == "private" {
+				writeProxyError(w, http.StatusNotFound, "doc not found")
+				return
+			}
 		}
 		var overlay *workspaceOverlay
 		if target.RewriteWorkspaceObject && resp.StatusCode == http.StatusOK {
@@ -640,6 +660,18 @@ func parseConnectionTokens(vals []string) map[string]struct{} {
 		}
 	}
 	return out
+}
+
+func isSameOriginURL(u *url.URL, remoteServerURL string) bool {
+	if u == nil {
+		return false
+	}
+	base, err := url.Parse(remoteServerURL)
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(u.Scheme, base.Scheme) &&
+		canonicalHostPort(u.Scheme, u.Host) == canonicalHostPort(base.Scheme, base.Host)
 }
 
 func handleUpstreamStatus(target ProxyTarget, statusCode int) {

@@ -88,11 +88,11 @@ func (q *Queries) AddDelegatedSubscriber(ctx context.Context, arg AddDelegatedSu
 
 const addIssueSubscriber = `-- name: AddIssueSubscriber :execrows
 INSERT INTO issue_subscriber (issue_id, user_type, user_id, reason)
-SELECT $4::uuid, $1::text, $2::uuid, $3::text
+SELECT $1::uuid, $2::text, $3::uuid, $4::text
 WHERE EXISTS (
     SELECT 1 FROM issue i
-    WHERE i.id = $4::uuid
-      AND ($1::text <> 'member' OR i.origin_type IS DISTINCT FROM 'wetalk_chat')
+    WHERE i.id = $1::uuid
+      AND ($2::text <> 'member' OR i.origin_type IS DISTINCT FROM 'wetalk_chat')
     FOR KEY SHARE
 )
 ON CONFLICT (issue_id, user_type, user_id) DO UPDATE
@@ -103,10 +103,10 @@ WHERE issue_subscriber.unsubscribed_at IS NULL
 `
 
 type AddIssueSubscriberParams struct {
+	IssueID  pgtype.UUID `json:"issue_id"`
 	UserType string      `json:"user_type"`
 	UserID   pgtype.UUID `json:"user_id"`
 	Reason   string      `json:"reason"`
-	IssueID  pgtype.UUID `json:"issue_id"`
 }
 
 // Auto-subscribe path (creator / assignee / commenter / mentioned / autopilot /
@@ -133,10 +133,10 @@ type AddIssueSubscriberParams struct {
 // and then writes nothing.
 func (q *Queries) AddIssueSubscriber(ctx context.Context, arg AddIssueSubscriberParams) (int64, error) {
 	result, err := q.db.Exec(ctx, addIssueSubscriber,
+		arg.IssueID,
 		arg.UserType,
 		arg.UserID,
 		arg.Reason,
-		arg.IssueID,
 	)
 	if err != nil {
 		return 0, err

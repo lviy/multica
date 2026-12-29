@@ -515,6 +515,23 @@ func TestAccountDeletionClosesWaysIntoConfirmedWorkspaces(t *testing.T) {
 		"workspace_id": ws, "inviter_id": userID, "invitee_email": "invitee-" + uuid.NewString()[:8] + "@example.test",
 		"role": "member", "status": "pending", "expires_at": testutil.Raw("now() + interval '7 days'"),
 	})
+	peerInvite := dbfx.Insert(t, "peer_invites", testutil.Cols{
+		"workspace_id": ws, "created_by": userID, "invitee_email": "peer-" + uuid.NewString()[:8] + "@example.test",
+		"role": "member", "access_mode": "read_only", "code_hash": "hash-" + uuid.NewString(),
+		"expires_at": testutil.Raw("now() + interval '1 day'"),
+	})
+	peerGrant := dbfx.Insert(t, "peer_grants", testutil.Cols{
+		"workspace_id": ws, "user_id": userID, "invitee_email": email,
+		"peer_instance_name": "https://peer.example", "role": "member", "access_mode": "read_write",
+		"token_hash": "tok-" + uuid.NewString(), "token_prefix": "mpt_test",
+	})
+	dbfx.Insert(t, "peer_workspace_mounts", testutil.Cols{
+		"user_id": userID, "remote_server_url": "https://peer.example",
+		"remote_workspace_id": uuid.NewString(), "remote_workspace_slug": "remote-lab",
+		"local_slug": "remote-lab-" + uuid.NewString()[:6], "remote_workspace_name": "Remote Lab",
+		"remote_issue_prefix": "RLAB", "remote_user_id": uuid.NewString(), "remote_grant_id": uuid.NewString(),
+		"role": "member", "access_mode": "read_write", "encrypted_token": []byte("sealed"),
+	})
 	codeID := dbfx.Insert(t, "verification_code", testutil.Cols{
 		"email": email, "code_hash": "x", "purpose": auth.VerificationPurposeAccountDeletion,
 		"expires_at": testutil.Raw("now() + interval '10 minutes'"),
@@ -530,6 +547,15 @@ func TestAccountDeletionClosesWaysIntoConfirmedWorkspaces(t *testing.T) {
 	}
 	if n := dbfx.Count(t, `SELECT count(*) FROM workspace_invitation WHERE id = $1`, invite); n != 0 {
 		t.Fatal("the invitation should be revoked")
+	}
+	if n := dbfx.Count(t, `SELECT count(*) FROM peer_invites WHERE id = $1 AND revoked_at IS NOT NULL`, peerInvite); n != 1 {
+		t.Fatal("the peer invite should be revoked")
+	}
+	if n := dbfx.Count(t, `SELECT count(*) FROM peer_grants WHERE id = $1 AND revoked_at IS NOT NULL`, peerGrant); n != 1 {
+		t.Fatal("the user's peer grant should be revoked")
+	}
+	if n := dbfx.Count(t, `SELECT count(*) FROM peer_workspace_mounts WHERE user_id = $1`, userID); n != 0 {
+		t.Fatal("the user's peer mounts should be deleted")
 	}
 }
 

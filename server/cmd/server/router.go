@@ -1891,8 +1891,8 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 
 	// P2P cross-instance handshake endpoints (outside Auth: authenticated by
 	// one-time pairing code or Bearer mpt_ peer token).
-	r.Post("/api/peer/pair/redeem", h.RedeemPeerInvite)
-	r.Post("/api/peer/grants/revoke-self", h.RevokeSelfPeerGrant)
+	r.With(authVerifyRL).Post("/api/peer/pair/redeem", h.RedeemPeerInvite)
+	r.With(authVerifyRL).Post("/api/peer/grants/revoke-self", h.RevokeSelfPeerGrant)
 
 	// Webhook ingress for autopilots. Outside the authenticated group on
 	// purpose: the bearer token in the URL path IS the credential. Workspace
@@ -2179,9 +2179,11 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 			r.With(handler.RequireHumanActor).Get("/api/me/desktop-clients", h.ListRecentDesktopClients)
 
 			// Guest-side P2P mount management and same-origin authenticated
-			// asset proxy for remote attachments & avatars (strictly human-only).
+			// asset proxy for remote attachments & avatars (strictly human-only,
+			// and never accessible via workspace-bound PATs).
 			r.Route("/api/peer/mounts", func(r chi.Router) {
 				r.Use(handler.RequireHumanActor)
+				r.Use(handler.RejectWorkspaceBoundPAT)
 				r.Get("/", h.ListPeerMounts)
 				r.Post("/connect", h.ConnectPeerMount)
 				r.Patch("/{mountId}", h.UpdatePeerMount)
@@ -2489,10 +2491,12 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 					// WeTalk integration: member-visible list; admin-only install + revoke.
 					r.Group(func(r chi.Router) {
 						r.Use(middleware.RequireWorkspaceMemberFromURL(queries, "id"))
+						r.Use(handler.RequireHumanActor)
 						r.Get("/wetalk/installations", h.ListWeTalkInstallations)
 					})
 					r.Group(func(r chi.Router) {
 						r.Use(middleware.RequireWorkspaceRoleFromURL(queries, "id", "owner", "admin"))
+						r.Use(handler.RequireHumanActor)
 						r.Delete("/wetalk/installations/{installationId}", h.RevokeWeTalkInstallation)
 						r.Post("/wetalk/install", h.RegisterWeTalkBot)
 					})

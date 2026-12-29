@@ -17,6 +17,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/multica-ai/multica/server/internal/auth"
+	"github.com/multica-ai/multica/server/internal/middleware"
 	"github.com/multica-ai/multica/server/internal/peer"
 	"github.com/multica-ai/multica/server/internal/realtime"
 	"github.com/multica-ai/multica/server/internal/util"
@@ -912,10 +913,11 @@ func (h *Handler) DeletePeerMount(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Best-effort notify host to revoke its grant.
+	// Best-effort notify host to revoke its grant asynchronously so an
+	// unreachable peer cannot stall unmounting for peerRevokeNotifyTimeout.
 	if h.PeerSecretBox != nil {
 		if plainToken, decErr := h.PeerSecretBox.Open(mount.EncryptedToken); decErr == nil {
-			h.notifyRemoteRevokeSelf(mount.RemoteServerUrl, string(plainToken))
+			go h.notifyRemoteRevokeSelf(mount.RemoteServerUrl, string(plainToken))
 		}
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -985,6 +987,18 @@ func (h *Handler) pickAvailablePeerSlug(ctx context.Context, userID pgtype.UUID,
 	return "", errors.New("could not find an available local_slug")
 }
 
+// RejectWorkspaceBoundPAT refuses workspace-scoped personal access tokens
+// (MUL-10994) on account-level peer mount endpoints.
+func RejectWorkspaceBoundPAT(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if pat, ok := middleware.PersonalAccessTokenFromContext(r.Context()); ok && pat.WorkspaceID != "" {
+			writeError(w, http.StatusForbidden, "workspace-scoped tokens cannot access peer workspaces")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 // PeerProxyMiddleware intercepts workspace-scoped HTTP requests targeting one
 // of the authenticated user's mounted peer workspaces and transparently reverse-
 // proxies them to the remote host instance.
@@ -1025,6 +1039,10 @@ func (h *Handler) PeerProxyMiddleware(next http.Handler) http.Handler {
 		}
 		if r.Header.Get("X-Actor-Source") == "task_token" {
 			writeError(w, http.StatusForbidden, "task tokens cannot access peer workspaces through proxy")
+			return
+		}
+		if pat, ok := middleware.PersonalAccessTokenFromContext(r.Context()); ok && pat.WorkspaceID != "" {
+			writeError(w, http.StatusForbidden, "workspace-scoped tokens cannot access peer workspaces")
 			return
 		}
 		target, ok := h.buildProxyTarget(w, mount, isExactWorkspaceGet(r))

@@ -789,4 +789,45 @@ func TestPluginActiveTasksReturnsRoomsParticipantsAndRespectsPrivacy(t *testing.
 	if !foundInTasksOnly {
 		t.Fatalf("tasks:read-only missing running task %s: %+v", runningTaskID, tasksOnlyBody.Tasks)
 	}
+
+	// 6. Hidden wetalk_chat backing issues and their active tasks must never
+	// leak through /v1/tasks/active.
+	wetalkIssueID := createTestIssue(t, "WeTalk hidden thread", "in_progress", "none")
+	if _, err := testPool.Exec(ctx, `UPDATE issue SET origin_type = 'wetalk_chat' WHERE id = $1`, wetalkIssueID); err != nil {
+		t.Fatalf("mark wetalk_chat issue: %v", err)
+	}
+	var wetalkTaskID string
+	if err := testPool.QueryRow(ctx, `
+		INSERT INTO agent_task_queue (agent_id, runtime_id, issue_id, status, priority, started_at)
+		VALUES ($1, $2, $3, 'running', 0, now())
+		RETURNING id`,
+		runnerAgentID, runtimeID, wetalkIssueID,
+	).Scan(&wetalkTaskID); err != nil {
+		t.Fatalf("insert wetalk active task: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = testPool.Exec(context.Background(), `DELETE FROM agent_task_queue WHERE id = $1`, wetalkTaskID)
+	})
+	wetalkInstall := installPluginForAction(t, []string{"tasks:read", "issues:read"})
+	wetalkCheckReq := pluginActionRequest(http.MethodGet, "/v1/tasks/active", wetalkInstall, nil, nil)
+	wetalkCheckReq.Header.Set("X-User-ID", plainMemberID)
+	wetalkCheckRec := httptest.NewRecorder()
+	testHandler.ListPluginActiveTasks(wetalkCheckRec, wetalkCheckReq)
+	if wetalkCheckRec.Code != http.StatusOK {
+		t.Fatalf("wetalk check /v1/tasks/active status=%d body=%s", wetalkCheckRec.Code, wetalkCheckRec.Body.String())
+	}
+	var wetalkCheckBody publicapiv1.ActiveTaskListResponse
+	if err := json.Unmarshal(wetalkCheckRec.Body.Bytes(), &wetalkCheckBody); err != nil {
+		t.Fatalf("decode wetalk check response: %v", err)
+	}
+	for _, task := range wetalkCheckBody.Tasks {
+		if task.ID == wetalkTaskID || task.IssueID == wetalkIssueID {
+			t.Fatalf("/v1/tasks/active leaked hidden wetalk_chat task: %+v", task)
+		}
+	}
+	for _, issue := range wetalkCheckBody.Issues {
+		if issue.ID == wetalkIssueID {
+			t.Fatalf("/v1/tasks/active leaked hidden wetalk_chat issue: %+v", issue)
+		}
+	}
 }

@@ -420,6 +420,7 @@ type accountDeletionCommit struct {
 	deletion              db.AccountDeletion
 	patHashes             []string
 	daemonTokenHashes     []string
+	revokedPeerGrantIDs   []pgtype.UUID
 	revokedInvitations    []revokedInvitation
 	deletedWorkspaceNames []string
 	// Every workspace the account belonged to when the deletion committed.
@@ -756,6 +757,12 @@ func (h *Handler) commitAccountDeletion(ctx context.Context, userID pgtype.UUID,
 	if out.daemonTokenHashes, err = qtx.DeleteDaemonTokensByOwner(ctx, userID); err != nil {
 		return out, err
 	}
+	if out.revokedPeerGrantIDs, err = qtx.RevokePeerGrantsByUser(ctx, userID); err != nil {
+		return out, err
+	}
+	if err := qtx.DeletePeerWorkspaceMountsByUser(ctx, userID); err != nil {
+		return out, err
+	}
 	if _, err := qtx.StopCloudAgentConnectionsByOwner(ctx, userID); err != nil {
 		return out, err
 	}
@@ -799,6 +806,11 @@ func (h *Handler) afterAccountDeletionCommit(ctx context.Context, userID string,
 	for _, hash := range commit.daemonTokenHashes {
 		h.DaemonTokenCache.Invalidate(ctx, hash)
 	}
+	if h.Hub != nil {
+		for _, gid := range commit.revokedPeerGrantIDs {
+			h.Hub.DisconnectPeerGrant(uuidToString(gid))
+		}
+	}
 	// workspace_ids lets the live-editing service drop the account's editors
 	// in each workspace now rather than when the cleanup removes the
 	// memberships (cmd/server/collab_listeners.go).
@@ -837,6 +849,9 @@ func (h *Handler) publishRevokedInvitations(ctx context.Context, actorID string,
 // the count holds until the deletion is done.
 func (h *Handler) closeWorkspaceToJoins(ctx context.Context, qtx *db.Queries, wsID pgtype.UUID, lockWorkspace bool) (int64, []revokedInvitation, error) {
 	if err := qtx.DeactivateWorkspaceShareLinks(ctx, wsID); err != nil {
+		return 0, nil, err
+	}
+	if err := qtx.RevokePendingPeerInvitesByWorkspace(ctx, wsID); err != nil {
 		return 0, nil, err
 	}
 	into, err := qtx.ListPendingInvitationsIntoWorkspace(ctx, wsID)

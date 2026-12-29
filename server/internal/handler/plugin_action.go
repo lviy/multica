@@ -1083,7 +1083,9 @@ func (h *Handler) loadPluginIssuesByIDs(ctx context.Context, workspaceID pgtype.
 	rows, err := h.DB.Query(ctx, `
 		SELECT id, number, title, status, priority, assignee_type, assignee_id, project_id
 		FROM issue
-		WHERE workspace_id = $1 AND id = ANY($2::uuid[])`,
+		WHERE workspace_id = $1
+		  AND id = ANY($2::uuid[])
+		  AND origin_type IS DISTINCT FROM 'wetalk_chat'`,
 		workspaceID, ids,
 	)
 	if err != nil {

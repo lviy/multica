@@ -116,6 +116,8 @@ const (
 	CredentialTaskToken CredentialType = "task_token"
 	// CredentialDaemonToken is an mdt_ daemon token.
 	CredentialDaemonToken CredentialType = "daemon_token"
+	// CredentialPeerToken is an mpt_ cross-instance peer access token.
+	CredentialPeerToken CredentialType = "peer_token"
 )
 
 // Principal records which credential authenticated a request. Auth

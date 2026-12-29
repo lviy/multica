@@ -110,7 +110,7 @@ export function PeerSharingSection({ workspaceId }: { workspaceId: string }) {
             </select>
           </div>
           <Button type="submit" disabled={!email.trim() || createInvite.isPending} aria-busy={createInvite.isPending}>
-            {createInvite.isPending ? <Loader2 className="animate-spin" /> : <Plus />}
+            {createInvite.isPending ? <Loader2 className="animate-spin motion-reduce:animate-none" /> : <Plus />}
             {createInvite.isPending ? t(($) => $.members.peer.generating) : t(($) => $.members.peer.generate)}
           </Button>
         </form>

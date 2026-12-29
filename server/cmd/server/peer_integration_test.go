@@ -1352,6 +1352,107 @@ func TestPeerDualInstanceEndToEnd(t *testing.T) {
 		}
 	})
 
+	// --- 3.5 Security Guards: Workspace-Bound PAT, WeTalk Human-Only, Peer Context Private Doc Isolation ---
+	t.Run("SecurityGuardsAndPrivacy", func(t *testing.T) {
+		// P0-1: A workspace-bound PAT (mul_) scoped to guestLocalWS must be
+		// rejected on PeerProxyMiddleware, /api/peer/context/*, and /api/peer/mounts/*.
+		rPAT := peerTestRequest(t, http.MethodPost, guestSrv.URL+"/api/tokens", guestJWT, nil, map[string]any{
+			"name":         "bound-local-pat",
+			"workspace_id": util.UUIDToString(guestLocalWS.ID),
+		})
+		if rPAT.StatusCode != http.StatusCreated {
+			b, _ := io.ReadAll(rPAT.Body)
+			t.Fatalf("create workspace-bound PAT = %d: %s", rPAT.StatusCode, b)
+		}
+		var patResp struct {
+			Token string `json:"token"`
+		}
+		_ = json.NewDecoder(rPAT.Body).Decode(&patResp)
+		rPAT.Body.Close()
+
+		for _, tc := range []struct {
+			name    string
+			method  string
+			url     string
+			headers map[string]string
+		}{
+			{"PeerProxyMiddleware", http.MethodGet, guestSrv.URL + "/api/issues", map[string]string{"X-Workspace-Slug": mount.LocalSlug}},
+			{"PeerContextWorkspaces", http.MethodGet, guestSrv.URL + "/api/peer/context/workspaces", nil},
+			{"PeerContextIssues", http.MethodGet, guestSrv.URL + "/api/peer/context/" + mount.LocalSlug + "/issues", nil},
+			{"PeerMountsList", http.MethodGet, guestSrv.URL + "/api/peer/mounts", nil},
+		} {
+			resp := peerTestRequest(t, tc.method, tc.url, patResp.Token, tc.headers, nil)
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusForbidden {
+				t.Fatalf("workspace-bound PAT on %s = %d, want 403", tc.name, resp.StatusCode)
+			}
+		}
+
+		// P0-2: WeTalk management routes must reject machine actors (mpt_).
+		rWTList := peerTestRequest(t, http.MethodGet, guestSrv.URL+"/api/workspaces/"+util.UUIDToString(sharedWS.ID)+"/wetalk/installations", guestJWT, map[string]string{"X-Workspace-Slug": mount.LocalSlug}, nil)
+		rWTList.Body.Close()
+		if rWTList.StatusCode != http.StatusForbidden {
+			t.Fatalf("proxied mpt_ GET /wetalk/installations = %d, want 403", rWTList.StatusCode)
+		}
+
+		// P0-5: Peer Context docs gateway must never expose the Host user's
+		// private docs, even if caller sends ?scope=private or ?scope=all.
+		rPrivDoc := peerTestRequest(t, http.MethodPost, hostSrv.URL+"/api/docs", guestJWT, map[string]string{"X-Workspace-Slug": sharedWS.Slug}, map[string]any{
+			"title":      "Guest Private Draft On Host",
+			"content":    "top secret draft",
+			"visibility": "private",
+		})
+		if rPrivDoc.StatusCode != http.StatusCreated {
+			b, _ := io.ReadAll(rPrivDoc.Body)
+			t.Fatalf("create private doc on host = %d: %s", rPrivDoc.StatusCode, b)
+		}
+		var privDoc struct {
+			ID string `json:"id"`
+		}
+		_ = json.NewDecoder(rPrivDoc.Body).Decode(&privDoc)
+		rPrivDoc.Body.Close()
+
+		rPubDoc := peerTestRequest(t, http.MethodPost, hostSrv.URL+"/api/docs", guestJWT, map[string]string{"X-Workspace-Slug": sharedWS.Slug}, map[string]any{
+			"title":      "Guest Workspace Doc On Host",
+			"content":    "shared team spec",
+			"visibility": "workspace",
+		})
+		if rPubDoc.StatusCode != http.StatusCreated {
+			b, _ := io.ReadAll(rPubDoc.Body)
+			t.Fatalf("create workspace doc on host = %d: %s", rPubDoc.StatusCode, b)
+		}
+		var pubDoc struct {
+			ID string `json:"id"`
+		}
+		_ = json.NewDecoder(rPubDoc.Body).Decode(&pubDoc)
+		rPubDoc.Body.Close()
+
+		rListDocs := peerTestRequest(t, http.MethodGet, guestSrv.URL+"/api/peer/context/"+mount.LocalSlug+"/docs?scope=private", guestJWT, nil, nil)
+		rawListDocs, _ := io.ReadAll(rListDocs.Body)
+		rListDocs.Body.Close()
+		if rListDocs.StatusCode != http.StatusOK {
+			t.Fatalf("peer context list docs = %d: %s", rListDocs.StatusCode, rawListDocs)
+		}
+		if strings.Contains(string(rawListDocs), privDoc.ID) {
+			t.Fatalf("peer context list docs leaked private doc %s: %s", privDoc.ID, rawListDocs)
+		}
+		if !strings.Contains(string(rawListDocs), pubDoc.ID) {
+			t.Fatalf("peer context list docs missing workspace doc %s: %s", pubDoc.ID, rawListDocs)
+		}
+
+		rGetPriv := peerTestRequest(t, http.MethodGet, guestSrv.URL+"/api/peer/context/"+mount.LocalSlug+"/docs/"+privDoc.ID, guestJWT, nil, nil)
+		rGetPriv.Body.Close()
+		if rGetPriv.StatusCode != http.StatusNotFound {
+			t.Fatalf("peer context get private doc = %d, want 404", rGetPriv.StatusCode)
+		}
+
+		rGetPub := peerTestRequest(t, http.MethodGet, guestSrv.URL+"/api/peer/context/"+mount.LocalSlug+"/docs/"+pubDoc.ID, guestJWT, nil, nil)
+		rGetPub.Body.Close()
+		if rGetPub.StatusCode != http.StatusOK {
+			t.Fatalf("peer context get workspace doc = %d, want 200", rGetPub.StatusCode)
+		}
+	})
+
 	// --- 4. Host Revocation Marks Mount Revoked Immediately, Guest Disconnect Calls revoke-self ---
 	rGrants := peerTestRequest(t, http.MethodGet, hostSrv.URL+"/api/workspaces/"+util.UUIDToString(sharedWS.ID)+"/peer/grants", hostOwnerJWT, nil, nil)
 	var grants []handler.PeerGrantResponse
@@ -1443,16 +1544,74 @@ func TestPeerDualInstanceEndToEnd(t *testing.T) {
 	}
 	rDelMount.Body.Close()
 
-	// Verify all grants belonging to guestSrv on Host A are now revoked (including the one revoked via revoke-self).
-	rGrantsFinal := peerTestRequest(t, http.MethodGet, hostSrv.URL+"/api/workspaces/"+util.UUIDToString(sharedWS.ID)+"/peer/grants", hostOwnerJWT, nil, nil)
-	var grantsFinal []handler.PeerGrantResponse
-	_ = json.NewDecoder(rGrantsFinal.Body).Decode(&grantsFinal)
-	rGrantsFinal.Body.Close()
-	for _, g := range grantsFinal {
-		if g.PeerInstanceName == guestSrv.URL && g.RevokedAt == nil {
-			t.Fatalf("expected guestSrv grant %s to be revoked via revoke-self", g.ID)
+	// Verify all grants belonging to guestSrv on Host A are now revoked (including the one revoked via async revoke-self).
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		rGrantsFinal := peerTestRequest(t, http.MethodGet, hostSrv.URL+"/api/workspaces/"+util.UUIDToString(sharedWS.ID)+"/peer/grants", hostOwnerJWT, nil, nil)
+		var grantsFinal []handler.PeerGrantResponse
+		_ = json.NewDecoder(rGrantsFinal.Body).Decode(&grantsFinal)
+		rGrantsFinal.Body.Close()
+		allRevoked := true
+		for _, g := range grantsFinal {
+			if g.PeerInstanceName == guestSrv.URL && g.RevokedAt == nil {
+				allRevoked = false
+				break
+			}
 		}
+		if allRevoked {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("expected all guestSrv grants to be revoked via async revoke-self, got %+v", grantsFinal)
+		}
+		time.Sleep(25 * time.Millisecond)
 	}
+
+	// P0-3: Verify removing a workspace member revokes their peer_grants so a
+	// re-invited user cannot silently resurrect an old mpt_ token.
+	t.Run("RemoveMemberRevokesPeerGrants", func(t *testing.T) {
+		rInvRM := peerTestRequest(t, http.MethodPost, hostSrv.URL+"/api/workspaces/"+util.UUIDToString(sharedWS.ID)+"/peer/invites", hostOwnerJWT, nil, map[string]any{
+			"invitee_email": guestUser.Email,
+			"role":          "member",
+			"access_mode":   "read_only",
+		})
+		var invRM handler.PeerInviteResponse
+		_ = json.NewDecoder(rInvRM.Body).Decode(&invRM)
+		rInvRM.Body.Close()
+		pRM, _ := peer.DecodePairingCode(invRM.PairingCode)
+		rRedRM := peerTestRequest(t, http.MethodPost, hostSrv.URL+"/api/peer/pair/redeem", "", nil, map[string]any{
+			"code":               pRM.Code,
+			"peer_instance_name": "member-revoke-test",
+			"requester_email":    guestUser.Email,
+		})
+		var redRM struct {
+			PeerToken string `json:"peer_token"`
+		}
+		_ = json.NewDecoder(rRedRM.Body).Decode(&redRM)
+		rRedRM.Body.Close()
+
+		memberRow, err := queries.GetMemberByUserAndWorkspace(ctx, db.GetMemberByUserAndWorkspaceParams{
+			UserID:      guestUser.ID,
+			WorkspaceID: sharedWS.ID,
+		})
+		if err != nil {
+			t.Fatalf("lookup guestUser member row: %v", err)
+		}
+		rDelMem := peerTestRequest(t, http.MethodDelete, hostSrv.URL+"/api/workspaces/"+util.UUIDToString(sharedWS.ID)+"/members/"+util.UUIDToString(memberRow.ID), hostOwnerJWT, nil, nil)
+		if rDelMem.StatusCode != http.StatusNoContent {
+			b, _ := io.ReadAll(rDelMem.Body)
+			t.Fatalf("remove member = %d: %s", rDelMem.StatusCode, b)
+		}
+		rDelMem.Body.Close()
+
+		// Re-add member directly to simulate a later re-invite: old mpt_ MUST stay 401.
+		_, _ = queries.CreateMember(ctx, db.CreateMemberParams{WorkspaceID: sharedWS.ID, UserID: guestUser.ID, Role: "member"})
+		rRevived := peerTestRequest(t, http.MethodGet, hostSrv.URL+"/api/issues", redRM.PeerToken, map[string]string{"X-Workspace-Slug": sharedWS.Slug}, nil)
+		rRevived.Body.Close()
+		if rRevived.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("old mpt_ after member removal + re-add = %d, want 401", rRevived.StatusCode)
+		}
+	})
 
 	// P0-6: Verify DeleteWorkspace sweeps peer_invites and peer_grants cleanly
 	// without relying on foreign key cascades.

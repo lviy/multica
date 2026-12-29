@@ -273,6 +273,10 @@ func (h *Handler) loadDoc(w http.ResponseWriter, r *http.Request, wsUUID pgtype.
 		}
 		return db.Doc{}, false
 	}
+	if r.URL.Query().Get("scope") == docScopeWorkspace && doc.Visibility == docVisibilityPrivate {
+		writeError(w, http.StatusNotFound, "doc not found")
+		return db.Doc{}, false
+	}
 	if !canAccessDoc(doc.Visibility, doc.OwnerID, h.docViewerID(r)) {
 		writeError(w, http.StatusNotFound, "doc not found")
 		return db.Doc{}, false

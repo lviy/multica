@@ -139,7 +139,7 @@ export function PeerMountsDialog({
                   autoComplete="off"
                 />
               </div>
-              <label className="flex cursor-pointer items-start gap-2.5 text-body">
+              <label className="flex cursor-pointer items-start gap-2 text-body">
                 <Checkbox
                   checked={allowAgentRead}
                   onCheckedChange={(checked) => setAllowAgentRead(checked === true)}
@@ -153,7 +153,7 @@ export function PeerMountsDialog({
                 </span>
               </label>
               <Button type="submit" className="w-full" disabled={!pairingCode.trim() || busy} aria-busy={connect.isPending}>
-                {connect.isPending ? <Loader2 className="animate-spin" /> : <Network />}
+                {connect.isPending ? <Loader2 className="animate-spin motion-reduce:animate-none" /> : <Network />}
                 {connect.isPending ? t(($) => $.rail.peer.connecting) : t(($) => $.rail.peer.connect)}
               </Button>
             </form>

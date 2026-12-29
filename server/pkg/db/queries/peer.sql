@@ -88,6 +88,28 @@ SET revoked_at = COALESCE(revoked_at, now())
 WHERE token_hash = $1
 RETURNING id;
 
+-- name: RevokePeerGrantsByWorkspaceAndUser :many
+UPDATE peer_grants
+SET revoked_at = now()
+WHERE workspace_id = $1
+  AND user_id = $2
+  AND revoked_at IS NULL
+RETURNING id;
+
+-- name: RevokePeerGrantsByUser :many
+UPDATE peer_grants
+SET revoked_at = now()
+WHERE user_id = $1
+  AND revoked_at IS NULL
+RETURNING id;
+
+-- name: RevokePendingPeerInvitesByWorkspace :exec
+UPDATE peer_invites
+SET revoked_at = now()
+WHERE workspace_id = $1
+  AND redeemed_at IS NULL
+  AND revoked_at IS NULL;
+
 -- name: UpsertPeerWorkspaceMount :one
 INSERT INTO peer_workspace_mounts (
     user_id, remote_server_url, remote_workspace_id, remote_workspace_slug,
@@ -164,3 +186,7 @@ WHERE id = $1 AND user_id = $2;
 DELETE FROM peer_workspace_mounts
 WHERE id = $1 AND user_id = $2
 RETURNING *;
+
+-- name: DeletePeerWorkspaceMountsByUser :exec
+DELETE FROM peer_workspace_mounts
+WHERE user_id = $1;

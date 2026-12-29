@@ -167,6 +167,16 @@ func (q *Queries) DeletePeerWorkspaceMount(ctx context.Context, arg DeletePeerWo
 	return i, err
 }
 
+const deletePeerWorkspaceMountsByUser = `-- name: DeletePeerWorkspaceMountsByUser :exec
+DELETE FROM peer_workspace_mounts
+WHERE user_id = $1
+`
+
+func (q *Queries) DeletePeerWorkspaceMountsByUser(ctx context.Context, userID pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, deletePeerWorkspaceMountsByUser, userID)
+	return err
+}
+
 const getActivePeerGrantByTokenHash = `-- name: GetActivePeerGrantByTokenHash :one
 SELECT id, workspace_id, invite_id, user_id, invitee_email, peer_instance_name, role, access_mode, token_hash, token_prefix, last_used_at, revoked_at, created_at FROM peer_grants
 WHERE token_hash = $1
@@ -616,6 +626,68 @@ func (q *Queries) RevokePeerGrantByTokenHash(ctx context.Context, tokenHash stri
 	return id, err
 }
 
+const revokePeerGrantsByUser = `-- name: RevokePeerGrantsByUser :many
+UPDATE peer_grants
+SET revoked_at = now()
+WHERE user_id = $1
+  AND revoked_at IS NULL
+RETURNING id
+`
+
+func (q *Queries) RevokePeerGrantsByUser(ctx context.Context, userID pgtype.UUID) ([]pgtype.UUID, error) {
+	rows, err := q.db.Query(ctx, revokePeerGrantsByUser, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []pgtype.UUID{}
+	for rows.Next() {
+		var id pgtype.UUID
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const revokePeerGrantsByWorkspaceAndUser = `-- name: RevokePeerGrantsByWorkspaceAndUser :many
+UPDATE peer_grants
+SET revoked_at = now()
+WHERE workspace_id = $1
+  AND user_id = $2
+  AND revoked_at IS NULL
+RETURNING id
+`
+
+type RevokePeerGrantsByWorkspaceAndUserParams struct {
+	WorkspaceID pgtype.UUID `json:"workspace_id"`
+	UserID      pgtype.UUID `json:"user_id"`
+}
+
+func (q *Queries) RevokePeerGrantsByWorkspaceAndUser(ctx context.Context, arg RevokePeerGrantsByWorkspaceAndUserParams) ([]pgtype.UUID, error) {
+	rows, err := q.db.Query(ctx, revokePeerGrantsByWorkspaceAndUser, arg.WorkspaceID, arg.UserID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []pgtype.UUID{}
+	for rows.Next() {
+		var id pgtype.UUID
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const revokePeerInvite = `-- name: RevokePeerInvite :one
 UPDATE peer_invites
 SET revoked_at = now()
@@ -648,6 +720,19 @@ func (q *Queries) RevokePeerInvite(ctx context.Context, arg RevokePeerInvitePara
 		&i.CreatedAt,
 	)
 	return i, err
+}
+
+const revokePendingPeerInvitesByWorkspace = `-- name: RevokePendingPeerInvitesByWorkspace :exec
+UPDATE peer_invites
+SET revoked_at = now()
+WHERE workspace_id = $1
+  AND redeemed_at IS NULL
+  AND revoked_at IS NULL
+`
+
+func (q *Queries) RevokePendingPeerInvitesByWorkspace(ctx context.Context, workspaceID pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, revokePendingPeerInvitesByWorkspace, workspaceID)
+	return err
 }
 
 const updatePeerGrantLastUsed = `-- name: UpdatePeerGrantLastUsed :exec
