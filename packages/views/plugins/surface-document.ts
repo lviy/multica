@@ -23,7 +23,9 @@ function encodeUTF8(value: string): string {
 
 export interface SurfaceFrameDocumentInput {
   /** Short-lived URL on Multica's dedicated, cookie-free content origin. */
-  url: string;
+  url?: string;
+  /** Inline sandboxed HTML document for single-HTTPS-domain self-hosted deployments. */
+  document?: string;
   /** Single-use proof embedded in both trusted documents, never plugin code. */
   bridgeToken: string;
 }
@@ -35,27 +37,49 @@ export interface SurfaceFrameDocumentInput {
  * page-wide policy would also have to allow every attachment preview origin;
  * that wider list would let a hostile surface navigate to those origins. Here
  * the only network navigation an inner frame may make is back to the exact
- * Multica content origin that served it.
+ * Multica content origin that served it (or `srcdoc` in inline self-host mode).
  *
  * The outer frame is host-authored and same-origin with the app. The INNER
  * frame is still `sandbox="allow-scripts"` without `allow-same-origin`, so two
  * plugins receive distinct opaque origins and cannot inspect each other.
  */
-export function buildSurfaceFrameDocument({ url, bridgeToken }: SurfaceFrameDocumentInput): string {
-  const parsed = new URL(url);
-  if ((parsed.protocol !== "https:" && parsed.protocol !== "http:") || !bridgeToken) {
+export function buildSurfaceFrameDocument({ url, document: inlineDocument, bridgeToken }: SurfaceFrameDocumentInput): string {
+  if (!bridgeToken) {
     throw new Error("invalid plugin surface launch");
   }
 
-  const config = encodeUTF8(JSON.stringify({ url: parsed.toString(), bridgeToken }));
+  let frameSrcDirective: string;
+  let imgSrcDirective = "img-src 'none'";
+  let fontSrcDirective = "font-src 'none'";
+  let configPayload: { url?: string; document?: string; bridgeToken: string };
+  if (inlineDocument && inlineDocument.length > 0) {
+    // about:srcdoc inherits the parent wrapper's CSP and intersects it with the
+    // inner <meta> CSP, so img-src / font-src must permit data:/blob: here too
+    // while sandbox="allow-scripts" (without allow-same-origin) keeps it opaque.
+    frameSrcDirective = "frame-src 'self'";
+    imgSrcDirective = "img-src data: blob:";
+    fontSrcDirective = "font-src data:";
+    configPayload = { document: inlineDocument, bridgeToken };
+  } else if (url) {
+    const parsed = new URL(url);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+      throw new Error("invalid plugin surface launch");
+    }
+    frameSrcDirective = `frame-src ${parsed.origin}`;
+    configPayload = { url: parsed.toString(), bridgeToken };
+  } else {
+    throw new Error("invalid plugin surface launch");
+  }
+
+  const config = encodeUTF8(JSON.stringify(configPayload));
   const csp = [
     "default-src 'none'",
     "script-src 'unsafe-inline'",
     "style-src 'unsafe-inline'",
-    `frame-src ${parsed.origin}`,
+    frameSrcDirective,
     "connect-src 'none'",
-    "img-src 'none'",
-    "font-src 'none'",
+    imgSrcDirective,
+    fontSrcDirective,
     "object-src 'none'",
     "base-uri 'none'",
     "form-action 'none'",
@@ -127,8 +151,13 @@ body { overflow: hidden; background: transparent; }
     config.bridgeToken = "";
   });
 
-  child.src = config.url;
-  config.url = "";
+  if (config.document) {
+    child.srcdoc = config.document;
+    config.document = "";
+  } else {
+    child.src = config.url;
+    config.url = "";
+  }
   document.getElementById("multica-plugin-root").appendChild(child);
 })();
 </script>

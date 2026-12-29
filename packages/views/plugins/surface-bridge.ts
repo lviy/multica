@@ -19,11 +19,14 @@ type BridgeMethod = "GET" | "POST" | "PATCH" | "PUT" | "DELETE";
 
 type BridgeRequest =
   | { id: string; kind: "action"; method: BridgeMethod; path: string; body?: unknown }
-  | { id: string; kind: "ui.resize"; height: number };
+  | { id: string; kind: "ui.resize"; height: number }
+  | { id: string; kind: "ui.navigate"; issueRef: string };
 
 /** Paths a surface may name. Anything else is refused before it reaches fetch. */
 const ALLOWED_PATHS: RegExp[] = [
   /^\/context$/,
+  /^\/agents$/,
+  /^\/tasks\/active$/,
   /^\/issues\/[^/]+$/,
   /^\/issues\/[^/]+\/comments$/,
   /^\/storage\/(workspace|user)$/,
@@ -36,6 +39,7 @@ const ALLOWED_PATHS: RegExp[] = [
 ];
 
 const MAX_RESIZE_PX = 4000;
+const SAFE_ISSUE_REF = /^[A-Za-z0-9_-]{1,128}$/;
 
 /**
  * The path reaches fetch as part of a URL, and the URL parser normalizes it
@@ -62,6 +66,9 @@ function isBridgeRequest(value: unknown): value is BridgeRequest {
   const candidate = value as Record<string, unknown>;
   if (typeof candidate.id !== "string") return false;
   if (candidate.kind === "ui.resize") return typeof candidate.height === "number";
+  if (candidate.kind === "ui.navigate") {
+    return typeof candidate.issueRef === "string" && SAFE_ISSUE_REF.test(candidate.issueRef);
+  }
   return (
     candidate.kind === "action" &&
     typeof candidate.path === "string" &&
@@ -78,6 +85,7 @@ export interface SurfaceBridgeOptions {
   /** Mounted-on issue, forwarded to /context so the surface knows where it is. */
   issueId?: string;
   onResize?: (height: number) => void;
+  onNavigate?: (issueRef: string) => void;
 }
 
 export interface SurfaceBridge {
@@ -104,6 +112,10 @@ export function createSurfaceBridge(options: SurfaceBridgeOptions): SurfaceBridg
       // Clamped: a surface asking for a 10-million-pixel frame is a bug or an
       // attempt to push the rest of the page out of view.
       options.onResize?.(Math.min(Math.max(0, request.height), MAX_RESIZE_PX));
+      return;
+    }
+    if (request.kind === "ui.navigate") {
+      options.onNavigate?.(request.issueRef);
       return;
     }
 

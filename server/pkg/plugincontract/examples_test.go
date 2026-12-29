@@ -61,3 +61,43 @@ func TestShippedExamplesParseAndInstallOnThisHost(t *testing.T) {
 		t.Fatal("no example manifests were found; this test would pass vacuously")
 	}
 }
+
+func TestShippedPluginsParseBundleAndInstallOnThisHost(t *testing.T) {
+	root := filepath.Join("..", "..", "..", "plugins")
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		t.Fatalf("read plugins directory: %v", err)
+	}
+
+	found := 0
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		dir := filepath.Join(root, entry.Name())
+		if _, err := os.Stat(filepath.Join(dir, plugincontract.ManifestFilename)); os.IsNotExist(err) {
+			continue
+		}
+		found++
+
+		t.Run(entry.Name(), func(t *testing.T) {
+			bundle, err := plugincontract.ParseBundleFromDir(func(rel string) ([]byte, bool, error) {
+				data, readErr := os.ReadFile(filepath.Join(dir, filepath.FromSlash(rel)))
+				if os.IsNotExist(readErr) {
+					return nil, false, nil
+				}
+				return data, readErr == nil, readErr
+			})
+			if err != nil {
+				t.Fatalf("ParseBundleFromDir(%s): %v", entry.Name(), err)
+			}
+			if err := bundle.Manifest.CheckCapabilities(plugincontract.HostCapabilities()); err != nil {
+				t.Fatalf("CheckCapabilities(%s): %v", entry.Name(), err)
+			}
+		})
+	}
+
+	if found == 0 {
+		t.Fatal("no shipped plugin manifests were found")
+	}
+}

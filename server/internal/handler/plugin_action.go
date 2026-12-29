@@ -1,11 +1,13 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -936,4 +938,374 @@ func (h *Handler) DeletePluginStorage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func pluginHasWorkspaceTarget(targets []db.AgentInvocationTarget) bool {
+	for _, t := range targets {
+		if t.TargetType == "workspace" {
+			return true
+		}
+	}
+	return false
+}
+
+// pluginVisibleAgents returns active (non-archived, user-kind) agents visible
+// to actor in workspaceID in a single ListAgents + batch-targets pass.
+//   - Member actors follow the standard memberAllowedToViewAgent rule.
+//   - Non-member plugin actors (mpi_ install tokens and event/schedule mpc_
+//     tokens) have no human principal and only see workspace-wide public_to
+//     agents (TargetType == "workspace"), never private or member-scoped agents.
+func (h *Handler) pluginVisibleAgents(ctx context.Context, workspaceID pgtype.UUID, actor pluginActor) ([]db.Agent, map[string]struct{}, bool) {
+	agents, err := h.Queries.ListAgents(ctx, workspaceID)
+	if err != nil {
+		return nil, nil, false
+	}
+	targetsByAgent, ok := h.loadInvocationTargetsByAgent(ctx, agents)
+	if !ok {
+		return nil, nil, false
+	}
+	visible := make([]db.Agent, 0, len(agents))
+	allowed := make(map[string]struct{}, len(agents))
+	memberUserID := ""
+	memberRole := ""
+	if actor.isMember() {
+		memberUserID = uuidToString(actor.Member.UserID)
+		memberRole = actor.Member.Role
+	}
+	for _, a := range agents {
+		aid := uuidToString(a.ID)
+		targets := targetsByAgent[aid]
+		if actor.isMember() {
+			if !memberAllowedToViewAgent(a, targets, memberUserID, memberRole) {
+				continue
+			}
+		} else {
+			if a.PermissionMode != "public_to" || !pluginHasWorkspaceTarget(targets) {
+				continue
+			}
+		}
+		visible = append(visible, a)
+		allowed[aid] = struct{}{}
+	}
+	return visible, allowed, true
+}
+
+// ListPluginAgents — GET /v1/agents
+func (h *Handler) ListPluginAgents(w http.ResponseWriter, r *http.Request) {
+	caller, actor, ok := h.pluginCaller(w, r, plugincontract.ScopeAgentsRead)
+	if !ok {
+		return
+	}
+	agents, _, ok := h.pluginVisibleAgents(r.Context(), caller.WorkspaceID, actor)
+	if !ok {
+		publicapiv1.WriteProblem(w, r, http.StatusInternalServerError, "internal_error", "failed to list agents")
+		return
+	}
+	resp := make([]publicapiv1.Agent, 0, len(agents))
+	for _, agent := range agents {
+		resp = append(resp, publicapiv1.Agent{
+			ID:        uuidToString(agent.ID),
+			Name:      agent.Name,
+			AvatarURL: h.resolveAvatarURLPtr(textToPtr(agent.AvatarUrl)),
+		})
+	}
+	writeJSON(w, http.StatusOK, publicapiv1.AgentListResponse{Agents: resp})
+}
+
+type pluginActiveTaskRow struct {
+	ID        pgtype.UUID
+	AgentID   pgtype.UUID
+	IssueID   pgtype.UUID
+	Status    string
+	StartedAt pgtype.Timestamptz
+	CreatedAt pgtype.Timestamptz
+}
+
+func (h *Handler) loadPluginActiveIssueTasks(ctx context.Context, workspaceID pgtype.UUID) ([]pluginActiveTaskRow, error) {
+	if h.DB == nil {
+		return nil, errors.New("database pool not configured")
+	}
+	rows, err := h.DB.Query(ctx, `
+		SELECT atq.id, atq.agent_id, atq.issue_id, atq.status, atq.started_at, atq.created_at
+		FROM agent_task_queue atq
+		JOIN agent a ON a.id = atq.agent_id
+		WHERE a.workspace_id = $1
+		  AND a.kind = 'user'
+		  AND a.archived_at IS NULL
+		  AND atq.status IN ('running', 'dispatched', 'queued', 'waiting_local_directory')
+		  AND atq.issue_id IS NOT NULL
+		  AND atq.chat_session_id IS NULL
+		  AND atq.autopilot_run_id IS NULL
+		ORDER BY atq.created_at ASC, atq.id ASC`,
+		workspaceID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	result := make([]pluginActiveTaskRow, 0)
+	for rows.Next() {
+		var row pluginActiveTaskRow
+		if err := rows.Scan(
+			&row.ID,
+			&row.AgentID,
+			&row.IssueID,
+			&row.Status,
+			&row.StartedAt,
+			&row.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		result = append(result, row)
+	}
+	return result, rows.Err()
+}
+
+type pluginActiveIssueRow struct {
+	ID           pgtype.UUID
+	Number       int32
+	Title        string
+	Status       string
+	Priority     string
+	AssigneeType pgtype.Text
+	AssigneeID   pgtype.UUID
+	ProjectID    pgtype.UUID
+}
+
+func (h *Handler) loadPluginIssuesByIDs(ctx context.Context, workspaceID pgtype.UUID, ids []pgtype.UUID) (map[string]pluginActiveIssueRow, error) {
+	result := make(map[string]pluginActiveIssueRow, len(ids))
+	if len(ids) == 0 {
+		return result, nil
+	}
+	if h.DB == nil {
+		return nil, errors.New("database pool not configured")
+	}
+	rows, err := h.DB.Query(ctx, `
+		SELECT id, number, title, status, priority, assignee_type, assignee_id, project_id
+		FROM issue
+		WHERE workspace_id = $1 AND id = ANY($2::uuid[])`,
+		workspaceID, ids,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var row pluginActiveIssueRow
+		if err := rows.Scan(
+			&row.ID,
+			&row.Number,
+			&row.Title,
+			&row.Status,
+			&row.Priority,
+			&row.AssigneeType,
+			&row.AssigneeID,
+			&row.ProjectID,
+		); err != nil {
+			return nil, err
+		}
+		result[uuidToString(row.ID)] = row
+	}
+	return result, rows.Err()
+}
+
+func (h *Handler) loadIssueParticipantAgentIDs(ctx context.Context, workspaceID pgtype.UUID, issueIDs []pgtype.UUID) (map[string]map[string]struct{}, error) {
+	participants := make(map[string]map[string]struct{}, len(issueIDs))
+	if len(issueIDs) == 0 {
+		return participants, nil
+	}
+	if h.DB == nil {
+		return nil, errors.New("database pool not configured")
+	}
+	rows, err := h.DB.Query(ctx, `
+		SELECT issue_id, agent_id
+		FROM (
+			SELECT atq.issue_id, atq.agent_id
+			FROM agent_task_queue atq
+			JOIN agent a ON a.id = atq.agent_id
+			WHERE atq.issue_id = ANY($1::uuid[])
+			  AND a.workspace_id = $2
+			  AND a.kind = 'user'
+			  AND a.archived_at IS NULL
+			UNION
+			SELECT c.issue_id, c.author_id AS agent_id
+			FROM comment c
+			JOIN agent a ON a.id = c.author_id
+			WHERE c.issue_id = ANY($1::uuid[])
+			  AND c.workspace_id = $2
+			  AND c.author_type = 'agent'
+			  AND c.deleted_at IS NULL
+			  AND a.kind = 'user'
+			  AND a.archived_at IS NULL
+		) p`,
+		issueIDs, workspaceID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var issueID, agentID pgtype.UUID
+		if err := rows.Scan(&issueID, &agentID); err != nil {
+			return nil, err
+		}
+		iid := uuidToString(issueID)
+		aid := uuidToString(agentID)
+		if participants[iid] == nil {
+			participants[iid] = make(map[string]struct{})
+		}
+		participants[iid][aid] = struct{}{}
+	}
+	return participants, rows.Err()
+}
+
+// ListPluginActiveTasks — GET /v1/tasks/active
+func (h *Handler) ListPluginActiveTasks(w http.ResponseWriter, r *http.Request) {
+	caller, actor, ok := h.pluginCaller(w, r, plugincontract.ScopeTasksRead)
+	if !ok {
+		return
+	}
+	_, allowed, ok := h.pluginVisibleAgents(r.Context(), caller.WorkspaceID, actor)
+	if !ok {
+		publicapiv1.WriteProblem(w, r, http.StatusInternalServerError, "internal_error", "failed to resolve agent access")
+		return
+	}
+	var hidden projectaccess.Hidden
+	var err error
+	if actor.isMember() {
+		hidden, err = projectaccess.ForMember(r.Context(), h.Queries, actor.Member)
+	} else {
+		// A viewer with no human principal (mpi_ install token or event/schedule
+		// mpc_ token) must see no private project (MUL-9284 / projectaccess).
+		hidden, err = projectaccess.ForPrincipals(r.Context(), h.Queries, caller.WorkspaceID)
+	}
+	if err != nil {
+		publicapiv1.WriteProblem(w, r, http.StatusInternalServerError, "internal_error", "failed to resolve project access")
+		return
+	}
+
+	activeRows, err := h.loadPluginActiveIssueTasks(r.Context(), caller.WorkspaceID)
+	if err != nil {
+		publicapiv1.WriteProblem(w, r, http.StatusInternalServerError, "internal_error", "failed to list active tasks")
+		return
+	}
+
+	candidates := make([]pluginActiveTaskRow, 0, len(activeRows))
+	seenIssueIDs := make(map[string]struct{})
+	issueUUIDs := make([]pgtype.UUID, 0)
+	for _, task := range activeRows {
+		if _, visible := allowed[uuidToString(task.AgentID)]; !visible {
+			continue
+		}
+		if caller.IssueScope.Valid && uuidToString(task.IssueID) != uuidToString(caller.IssueScope) {
+			continue
+		}
+		candidates = append(candidates, task)
+		iid := uuidToString(task.IssueID)
+		if _, exists := seenIssueIDs[iid]; !exists {
+			seenIssueIDs[iid] = struct{}{}
+			issueUUIDs = append(issueUUIDs, task.IssueID)
+		}
+	}
+
+	issuesByID, err := h.loadPluginIssuesByIDs(r.Context(), caller.WorkspaceID, issueUUIDs)
+	if err != nil {
+		publicapiv1.WriteProblem(w, r, http.StatusInternalServerError, "internal_error", "failed to load active task issues")
+		return
+	}
+
+	visibleIssueIDs := make([]pgtype.UUID, 0, len(issueUUIDs))
+	visibleIssueSet := make(map[string]struct{}, len(issueUUIDs))
+	for _, id := range issueUUIDs {
+		iid := uuidToString(id)
+		issue, exists := issuesByID[iid]
+		if !exists {
+			continue
+		}
+		if !hidden.CanSeeProject(issue.ProjectID) {
+			continue
+		}
+		visibleIssueSet[iid] = struct{}{}
+		visibleIssueIDs = append(visibleIssueIDs, id)
+	}
+
+	tasks := make([]publicapiv1.ActiveTask, 0, len(candidates))
+	for _, task := range candidates {
+		iid := uuidToString(task.IssueID)
+		if _, visible := visibleIssueSet[iid]; !visible {
+			continue
+		}
+		var startedAt *string
+		if task.StartedAt.Valid {
+			formatted := task.StartedAt.Time.UTC().Format(timeFormatRFC3339)
+			startedAt = &formatted
+		}
+		tasks = append(tasks, publicapiv1.ActiveTask{
+			ID:        uuidToString(task.ID),
+			AgentID:   uuidToString(task.AgentID),
+			IssueID:   iid,
+			Status:    task.Status,
+			StartedAt: startedAt,
+			CreatedAt: task.CreatedAt.Time.UTC().Format(timeFormatRFC3339),
+		})
+	}
+
+	issues := make([]publicapiv1.ActiveTaskIssue, 0)
+	if hasGrantedScope(caller.Scopes, plugincontract.ScopeIssuesRead) && len(visibleIssueIDs) > 0 {
+		prefix := ""
+		if workspace, err := h.Queries.GetWorkspace(r.Context(), caller.WorkspaceID); err == nil {
+			prefix = workspace.IssuePrefix
+		}
+		participantMap, err := h.loadIssueParticipantAgentIDs(r.Context(), caller.WorkspaceID, visibleIssueIDs)
+		if err != nil {
+			publicapiv1.WriteProblem(w, r, http.StatusInternalServerError, "internal_error", "failed to load issue participants")
+			return
+		}
+		issues = make([]publicapiv1.ActiveTaskIssue, 0, len(visibleIssueIDs))
+		for _, id := range visibleIssueIDs {
+			iid := uuidToString(id)
+			row := issuesByID[iid]
+			pSet := make(map[string]struct{})
+			for aid := range participantMap[iid] {
+				if _, ok := allowed[aid]; ok {
+					pSet[aid] = struct{}{}
+				}
+			}
+			if row.AssigneeType.Valid && row.AssigneeType.String == "agent" && row.AssigneeID.Valid {
+				aid := uuidToString(row.AssigneeID)
+				if _, ok := allowed[aid]; ok {
+					pSet[aid] = struct{}{}
+				}
+			}
+			for _, task := range tasks {
+				if task.IssueID == iid {
+					pSet[task.AgentID] = struct{}{}
+				}
+			}
+			participants := make([]string, 0, len(pSet))
+			for aid := range pSet {
+				participants = append(participants, aid)
+			}
+			sort.Strings(participants)
+			identifier := fmt.Sprintf("%s-%d", prefix, row.Number)
+			if prefix == "" {
+				identifier = iid
+			}
+			issues = append(issues, publicapiv1.ActiveTaskIssue{
+				ID:                  iid,
+				Identifier:          identifier,
+				Title:               row.Title,
+				Status:              row.Status,
+				Priority:            row.Priority,
+				AssigneeType:        textToPtr(row.AssigneeType),
+				AssigneeID:          uuidToPtr(row.AssigneeID),
+				ParticipantAgentIDs: participants,
+			})
+		}
+	}
+
+	writeJSON(w, http.StatusOK, publicapiv1.ActiveTaskListResponse{
+		Tasks:  tasks,
+		Issues: issues,
+	})
 }

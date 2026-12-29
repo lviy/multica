@@ -19,12 +19,13 @@ export interface PluginConfigField {
   multiline?: boolean;
 }
 
-export type PluginSurfaceType = "issue_panel" | "sidebar_panel" | "modal";
+export type PluginSurfaceType = "issue_panel" | "sidebar_panel" | "workspace_page" | "modal";
 
 export interface PluginSurface {
   key: string;
   type: PluginSurfaceType | string;
   name: string;
+  icon?: string;
   entry: string;
   platforms?: string[];
 }
@@ -161,7 +162,9 @@ export interface PluginPackageListResponse {
 /** One short-lived, installation-bound launch of a hosted surface. */
 export interface PluginSurfaceLaunch {
   /** Multica's cookie-free content URL, never the plugin author's server. */
-  url: string;
+  url?: string;
+  /** Optional inline sandboxed HTML document for single-origin self-hosted deployments. */
+  document?: string;
   /** Single-use proof the generated document must present to this frame. */
   bridge_token: string;
   version: string;

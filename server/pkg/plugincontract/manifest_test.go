@@ -494,7 +494,7 @@ func TestCheckCapabilitiesReportsEveryUnavailableContribution(t *testing.T) {
 	}
 
 	full := Capabilities{
-		SurfaceTypes:  map[string]bool{SurfaceIssuePanel: true, SurfaceSidebarPanel: true, SurfaceModal: true},
+		SurfaceTypes:  map[string]bool{SurfaceIssuePanel: true, SurfaceSidebarPanel: true, SurfaceWorkspacePage: true, SurfaceModal: true},
 		HookTriggers:  map[string]bool{TriggerUI: true, TriggerManual: true, TriggerAgent: true, TriggerEvent: true, TriggerSchedule: true},
 		HookTransport: map[string]bool{TransportHTTP: true, TransportMCP: true},
 		ResourceTypes: map[string]bool{ResourceSkill: true},
@@ -533,6 +533,58 @@ func TestHostCapabilitiesSupportsSidebarPanel(t *testing.T) {
 	}
 	if err := manifest.CheckCapabilities(host); err != nil {
 		t.Fatalf("CheckCapabilities(HostCapabilities()) rejected sidebar_panel: %v", err)
+	}
+}
+
+func TestHostCapabilitiesSupportsWorkspacePage(t *testing.T) {
+	host := HostCapabilities()
+	if !host.SurfaceTypes[SurfaceWorkspacePage] {
+		t.Fatal("HostCapabilities must enable workspace_page")
+	}
+	raw := []byte(`{
+		"manifest_version": 1,
+		"key": "lviylab.pixel-studio",
+		"name": "工作室",
+		"version": "1.0.0",
+		"author": { "name": "lviylab" },
+		"scopes": ["tasks:read", "issues:read", "agents:read"],
+		"contributes": {
+			"surfaces": [{
+				"key": "studio",
+				"type": "workspace_page",
+				"name": "工作室",
+				"icon": "gamepad",
+				"entry": "ui/main.js",
+				"platforms": ["web", "desktop"]
+			}]
+		}
+	}`)
+	manifest, _, err := ParseManifest(raw)
+	if err != nil {
+		t.Fatalf("ParseManifest(workspace_page): %v", err)
+	}
+	if err := manifest.CheckCapabilities(host); err != nil {
+		t.Fatalf("CheckCapabilities(HostCapabilities()) rejected workspace_page: %v", err)
+	}
+	badIcon := []byte(`{
+		"manifest_version": 1,
+		"key": "lviylab.pixel-studio",
+		"name": "工作室",
+		"version": "1.0.0",
+		"author": { "name": "lviylab" },
+		"scopes": ["tasks:read"],
+		"contributes": {
+			"surfaces": [{
+				"key": "studio",
+				"type": "workspace_page",
+				"name": "工作室",
+				"icon": "not-an-icon",
+				"entry": "ui/main.js"
+			}]
+		}
+	}`)
+	if _, _, err := ParseManifest(badIcon); err == nil {
+		t.Fatal("ParseManifest accepted unsupported surface icon")
 	}
 }
 

@@ -1,5 +1,5 @@
 import { lazy, useLayoutEffect } from "react";
-import { createMemoryRouter, Outlet, useLocation } from "react-router-dom";
+import { createMemoryRouter, Outlet, useLocation, useParams } from "react-router-dom";
 import type { RouteObject } from "react-router-dom";
 import { CreateIssueTab } from "./components/create-issue-tab";
 import { WorkspaceRouteLayout } from "./components/workspace-route-layout";
@@ -46,6 +46,12 @@ const AllViewsPage = lazy(() => import("@multica/views/issue-views").then((m) =>
 const InboxPage = lazy(() => import("@multica/views/inbox").then((m) => ({ default: m.InboxPage })));
 const ChatPage = lazy(() => import("@multica/views/chat").then((m) => ({ default: m.ChatPage })));
 const DesktopSettingsRoute = lazy(() => import("./pages/settings-page").then((m) => ({ default: m.DesktopSettingsRoute })));
+const PluginWorkspacePage = lazy(() => import("@multica/views/plugins").then((m) => ({ default: m.PluginWorkspacePage })));
+
+function DesktopPluginWorkspaceRoute() {
+  const { installationId = "", surfaceKey = "" } = useParams();
+  return <PluginWorkspacePage installationId={installationId} surfaceKey={surfaceKey} />;
+}
 
 const WORKSPACE_VIEW_SCOPE = { scope_type: "workspace" } as const;
 const MY_VIEW_SCOPE = { scope_type: "my" } as const;
@@ -150,6 +156,7 @@ export const appRoutes: RouteObject[] = [
           { path: "skills/:id", element: <SkillDetailPage /> },
           { path: "apps", element: <AppsPage /> },
           { path: "apps/:slug", element: <AppDetailPage /> },
+          { path: "plugins/:installationId/:surfaceKey", element: <DesktopPluginWorkspaceRoute /> },
           { path: "agents", element: <DesktopAgentsPage /> },
           { path: "agents/new", element: <DesktopChooseRuntimePage /> },
           { path: "agents/new/done/:agentId", element: <AgentCreatedPage /> },

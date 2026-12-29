@@ -148,6 +148,12 @@ type Config struct {
 	// routes /plugin-surfaces/* back to this server. It must not be the app/API
 	// origin: the route serves stored third-party JavaScript as HTML.
 	PluginSurfaceOrigin string
+	// PluginSurfaceInline is an opt-in mode for single-HTTPS-domain self-hosted
+	// deployments where no second HTTPS content origin is available. Launch
+	// returns the sandboxed HTML document inline (with an embedded <meta> CSP)
+	// so the host renders it via srcdoc inside a sandbox="allow-scripts" opaque
+	// inner iframe without triggering mixed-content blocks.
+	PluginSurfaceInline bool
 	// LLM* configure the basic LLM API layer (MUL-4238). They back the
 	// server-internal LLM helpers in pkg/llm (e.g. chat title generation).
 	// The generic OpenAI-compatible passthrough endpoints were removed in

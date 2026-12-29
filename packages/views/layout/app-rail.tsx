@@ -55,6 +55,11 @@ import { useRowMenu } from "../common/point-menu";
 import { ActionShortcutKeycaps } from "../common/shortcut-keycaps";
 import { useT } from "../i18n";
 import { AppLink, useIntentNavigate, useNavigation } from "../navigation";
+import {
+  pluginWorkspacePageKey,
+  resolvePluginSurfaceIcon,
+  useWorkspacePluginPages,
+} from "../plugins/plugin-workspace-page";
 import { AccountMenu } from "./account-menu";
 import { useAppShell } from "./app-shell-context";
 import { NewIssueButton, SearchButton } from "./global-actions";
@@ -423,6 +428,8 @@ export function AppRail({
   const savedOrder = useRailOrderStore((s) => s.order);
   const setOrder = useRailOrderStore((s) => s.setOrder);
   const order = useMemo(() => resolveRailOrder(savedOrder), [savedOrder]);
+  const { pathname } = useNavigation();
+  const pluginPages = useWorkspacePluginPages(wsId, guest);
   const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 5 } }));
   const { arm: armClickGuard, release: releaseClickGuard } = useDragClickGuard();
 
@@ -533,6 +540,36 @@ export function AppRail({
             </ul>
           </SortableContext>
         </DndContext>
+      )}
+      {!guest && pluginPages.length > 0 && (
+        <ul
+          data-slot="app-rail-plugin-pages"
+          className="mt-1.5 flex flex-col items-center gap-0.5 border-t border-sidebar-border/60 pt-1.5"
+        >
+          {pluginPages.map((target) => {
+            const key = pluginWorkspacePageKey(target);
+            const href = p.pluginPage(target.installation.id, target.surface.key);
+            const Icon = resolvePluginSurfaceIcon(target.surface.icon);
+            const active = pathname === href || pathname.startsWith(`${href}/`);
+            const label = target.surface.name;
+            return (
+              <li key={key} data-rail-plugin-page={key}>
+                <TruncatedTooltip content={label} side="right">
+                  <AppLink
+                    href={href}
+                    newTabTitle={label}
+                    draggable={false}
+                    aria-current={active ? "page" : undefined}
+                    className="group relative flex size-12 flex-col items-center justify-center gap-1 rounded-rail-item text-rail-item transition-colors outline-none hover:bg-rail-item-hover hover:text-rail-item-active-foreground focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-ring aria-[current=page]:bg-rail-item-active aria-[current=page]:font-medium aria-[current=page]:text-rail-item-active-foreground"
+                  >
+                    <Icon className="size-5" />
+                    <span className="max-w-full truncate px-0.5 text-micro leading-[14px]">{label}</span>
+                  </AppLink>
+                </TruncatedTooltip>
+              </li>
+            );
+          })}
+        </ul>
       )}
       <div className="mt-auto flex flex-col items-center gap-1 pt-2">
         {footerSlot}

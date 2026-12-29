@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -379,4 +380,76 @@ func TestEnforceStorageQuotaCountsBytesNotCharacters(t *testing.T) {
 	if len([]rune(oversized)) >= MaxPluginStorageValueBytes {
 		t.Fatal("fixture does not distinguish characters from bytes")
 	}
+}
+
+func TestSyncLocalInstallationGuards(t *testing.T) {
+	t.Run("defaults to disabled", func(t *testing.T) {
+		t.Setenv("MULTICA_PLUGIN_AUTO_SYNC", "")
+		svc := NewPluginService(nil, nil)
+		if svc.AutoSyncLocal {
+			t.Fatal("AutoSyncLocal should default to false")
+		}
+		t.Setenv("MULTICA_PLUGIN_AUTO_SYNC", "true")
+		svcOn := NewPluginService(nil, nil)
+		if !svcOn.AutoSyncLocal {
+			t.Fatal("AutoSyncLocal should be true when MULTICA_PLUGIN_AUTO_SYNC=true")
+		}
+	})
+
+	dir := t.TempDir()
+	badDir := filepath.Join(dir, "broken-plugin")
+	if err := os.MkdirAll(badDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(badDir, plugincontract.ManifestFilename), []byte("{invalid"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mismatchDir := filepath.Join(dir, "other-key")
+	if err := os.MkdirAll(filepath.Join(mismatchDir, "ui"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(mismatchDir, plugincontract.ManifestFilename), []byte(testManifestJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(mismatchDir, "ui", "main.js"), []byte("console.log('hi');"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	svc := &PluginService{
+		LocalDir:      dir,
+		AutoSyncLocal: true,
+		Host:          plugincontract.HostCapabilities(),
+	}
+
+	cases := []struct {
+		name string
+		inst db.PluginInstallation
+	}{
+		{"disabled installation", db.PluginInstallation{PluginKey: "broken-plugin", Enabled: false}},
+		{"path traversal key", db.PluginInstallation{PluginKey: "../escape", Enabled: true}},
+		{"missing directory", db.PluginInstallation{PluginKey: "not-on-disk", Enabled: true}},
+		{"invalid local manifest", db.PluginInstallation{PluginKey: "broken-plugin", Enabled: true}},
+		{"mismatched manifest key", db.PluginInstallation{PluginKey: "other-key", Enabled: true}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := svc.SyncLocalInstallation(context.Background(), tc.inst)
+			if err != nil {
+				t.Fatalf("SyncLocalInstallation returned error: %v", err)
+			}
+			if got.PluginKey != tc.inst.PluginKey {
+				t.Fatalf("got key %q, want %q", got.PluginKey, tc.inst.PluginKey)
+			}
+		})
+	}
+
+	t.Run("resolves namespaced plugin key inside short directory name", func(t *testing.T) {
+		dirName, ok := svc.findLocalPluginDir("com.example.hello")
+		if !ok || dirName != "other-key" {
+			t.Fatalf("findLocalPluginDir(com.example.hello) = (%q, %v), want (other-key, true)", dirName, ok)
+		}
+		if _, ok := svc.findLocalPluginDir("com.example.missing"); ok {
+			t.Fatal("findLocalPluginDir should return false for unknown plugin keys")
+		}
+	})
 }

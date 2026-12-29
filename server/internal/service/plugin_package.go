@@ -4,8 +4,10 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -100,6 +102,166 @@ func (s *PluginService) PublishLocalBundle(ctx context.Context, workspaceID, use
 		return PluginPackageSummary{}, pluginErrf(PluginErrorInvalid, "local plugin package is invalid: %v", err)
 	}
 	return s.publish(ctx, workspaceID, userID, bundle, true)
+}
+
+func (s *PluginService) findLocalPluginDir(pluginKey string) (string, bool) {
+	if s.LocalDir == "" || pluginKey == "" {
+		return "", false
+	}
+	if !strings.ContainsAny(pluginKey, `/\`) && !strings.HasPrefix(pluginKey, ".") {
+		if _, err := os.Stat(filepath.Join(s.LocalDir, pluginKey, plugincontract.ManifestFilename)); err == nil {
+			return pluginKey, true
+		}
+	}
+	entries, err := os.ReadDir(s.LocalDir)
+	if err != nil {
+		return "", false
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if !entry.IsDir() || strings.HasPrefix(name, ".") {
+			continue
+		}
+		raw, err := s.readLocalFile(name, plugincontract.ManifestFilename)
+		if err != nil {
+			continue
+		}
+		var header struct {
+			Key string `json:"key"`
+		}
+		if err := json.Unmarshal(raw, &header); err == nil && header.Key == pluginKey {
+			return name, true
+		}
+	}
+	return "", false
+}
+
+// SyncLocalInstallation automatically publishes and upgrades an already-installed
+// plugin from MULTICA_PLUGIN_DIR when MULTICA_PLUGIN_AUTO_SYNC=true and local
+// files changed. It matches either MULTICA_PLUGIN_DIR/<plugin_key> or any
+// immediate subdirectory whose multica.plugin.json declares the same key. It
+// refuses to silently upgrade if the updated manifest requests any new scope
+// beyond installation.GrantedScopes, and leaves the running installation
+// untouched if local edits are temporarily invalid.
+func (s *PluginService) SyncLocalInstallation(ctx context.Context, installation db.PluginInstallation) (db.PluginInstallation, error) {
+	if !s.AutoSyncLocal || s.LocalDir == "" || !installation.Enabled {
+		return installation, nil
+	}
+	dirName, ok := s.findLocalPluginDir(installation.PluginKey)
+	if !ok {
+		return installation, nil
+	}
+
+	bundle, err := plugincontract.ParseBundleFromDir(func(entry string) ([]byte, bool, error) {
+		content, readErr := s.readLocalFile(dirName, entry)
+		var pluginErr *PluginError
+		if errors.As(readErr, &pluginErr) && pluginErr.Kind == PluginErrorNotFound {
+			return nil, false, nil
+		}
+		if readErr != nil {
+			return nil, false, readErr
+		}
+		return content, true, nil
+	})
+	if err != nil {
+		slog.Warn("plugins: skipping auto-sync for invalid local bundle", "plugin_key", installation.PluginKey, "error", err)
+		return installation, nil
+	}
+	if bundle.Manifest.Key != installation.PluginKey {
+		slog.Warn("plugins: skipping auto-sync because local manifest key does not match installation", "plugin_key", installation.PluginKey, "local_key", bundle.Manifest.Key)
+		return installation, nil
+	}
+	if err := bundle.Manifest.CheckCapabilities(s.Host); err != nil {
+		slog.Warn("plugins: skipping auto-sync because local bundle requires unsupported capabilities", "plugin_key", installation.PluginKey, "error", err)
+		return installation, nil
+	}
+
+	localDigest := BundleDigest(bundle)
+	currentVersion, err := s.Queries.GetWorkspacePluginPackageVersion(ctx, db.GetWorkspacePluginPackageVersionParams{
+		WorkspaceID: installation.WorkspaceID,
+		ID:          installation.PackageVersionID,
+	})
+	if err == nil && currentVersion.Digest == localDigest {
+		return installation, nil
+	}
+
+	var grantedScopes []string
+	if err := json.Unmarshal(installation.GrantedScopes, &grantedScopes); err != nil {
+		slog.Warn("plugins: skipping auto-sync because installation granted scopes are unreadable", "plugin_key", installation.PluginKey, "error", err)
+		return installation, nil
+	}
+	if added := addedScopes(grantedScopes, bundle.Manifest.Scopes); len(added) > 0 {
+		slog.Warn("plugins: skipping auto-sync because new scopes require human approval", "plugin_key", installation.PluginKey, "added_scopes", added)
+		return installation, nil
+	}
+
+	s.localSyncMu.Lock()
+	defer s.localSyncMu.Unlock()
+
+	latestInst, err := s.Queries.GetWorkspacePluginInstallationByKey(ctx, db.GetWorkspacePluginInstallationByKeyParams{
+		WorkspaceID: installation.WorkspaceID,
+		PluginKey:   installation.PluginKey,
+	})
+	if err != nil || !latestInst.Enabled {
+		return installation, nil
+	}
+	latestVer, err := s.Queries.GetWorkspacePluginPackageVersion(ctx, db.GetWorkspacePluginPackageVersionParams{
+		WorkspaceID: latestInst.WorkspaceID,
+		ID:          latestInst.PackageVersionID,
+	})
+	if err == nil && latestVer.Digest == localDigest {
+		return latestInst, nil
+	}
+	var latestGranted []string
+	if err := json.Unmarshal(latestInst.GrantedScopes, &latestGranted); err != nil {
+		return latestInst, nil
+	}
+	if added := addedScopes(latestGranted, bundle.Manifest.Scopes); len(added) > 0 {
+		slog.Warn("plugins: skipping auto-sync because new scopes require human approval", "plugin_key", latestInst.PluginKey, "added_scopes", added)
+		return latestInst, nil
+	}
+
+	targetVersionID := ""
+	if pkg, pkgErr := s.Queries.GetWorkspacePluginPackageByKey(ctx, db.GetWorkspacePluginPackageByKeyParams{
+		WorkspaceID: latestInst.WorkspaceID,
+		PluginKey:   latestInst.PluginKey,
+	}); pkgErr == nil {
+		if versions, listErr := s.Queries.ListPluginPackageVersions(ctx, pkg.ID); listErr == nil {
+			for _, v := range versions {
+				if v.Digest == localDigest {
+					targetVersionID = uuidString(v.ID)
+					break
+				}
+			}
+		}
+	}
+	if targetVersionID == "" {
+		summary, pubErr := s.publish(ctx, latestInst.WorkspaceID, latestInst.InstalledBy, bundle, true)
+		if pubErr != nil {
+			slog.Warn("plugins: auto-sync publish failed", "plugin_key", latestInst.PluginKey, "error", pubErr)
+			return latestInst, nil
+		}
+		for _, v := range summary.Versions {
+			if v.Digest == localDigest {
+				targetVersionID = v.ID
+				break
+			}
+		}
+		if targetVersionID == "" && len(summary.Versions) > 0 {
+			targetVersionID = summary.Versions[0].ID
+		}
+	}
+	if targetVersionID == "" {
+		return latestInst, nil
+	}
+
+	upgraded, upgErr := s.InstallPlugin(ctx, latestInst.WorkspaceID, latestInst.InstalledBy, targetVersionID, bundle.Manifest.Scopes)
+	if upgErr != nil {
+		slog.Warn("plugins: auto-sync upgrade failed", "plugin_key", latestInst.PluginKey, "version_id", targetVersionID, "error", upgErr)
+		return latestInst, nil
+	}
+	slog.Info("plugins: auto-synced local plugin installation", "plugin_key", upgraded.PluginKey, "version", upgraded.Version)
+	return upgraded, nil
 }
 
 // publish writes the package row, the version and its files in ONE transaction,

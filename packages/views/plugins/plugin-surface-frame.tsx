@@ -20,6 +20,8 @@ interface PluginSurfaceFrameProps {
   className?: string;
   /** Fill the parent container's height instead of sizing from ui.resize messages. */
   fillHeight?: boolean;
+  /** Host-mediated navigation when a surface asks to open an issue in this workspace. */
+  onNavigate?: (issueRef: string) => void;
 }
 
 /**
@@ -36,6 +38,7 @@ export function PluginSurfaceFrame({
   issueId,
   className,
   fillHeight = false,
+  onNavigate,
 }: PluginSurfaceFrameProps) {
   const frameRef = useRef<HTMLIFrameElement>(null);
   const anchorRef = useRef<HTMLDivElement>(null);
@@ -49,13 +52,17 @@ export function PluginSurfaceFrame({
   );
 
   const surfaceDocument = useMemo(() => {
-    if (!launch?.url || !launch.bridge_token) return null;
+    if ((!launch?.url && !launch?.document) || !launch.bridge_token) return null;
     try {
-      return buildSurfaceFrameDocument({ url: launch.url, bridgeToken: launch.bridge_token });
+      return buildSurfaceFrameDocument({
+        url: launch.url,
+        document: launch.document,
+        bridgeToken: launch.bridge_token,
+      });
     } catch {
       return null;
     }
-  }, [launch?.url, launch?.bridge_token]);
+  }, [launch?.url, launch?.document, launch?.bridge_token]);
 
   // Terminal state belongs to one rendered document on one issue. Comparing
   // the instance keeps an old failure/navigation from surviving a replacement
@@ -65,6 +72,9 @@ export function PluginSurfaceFrame({
   const [navigatedSurfaceInstance, setNavigatedSurfaceInstance] = useState<typeof surfaceInstance | null>(null);
   const failed = failedSurfaceInstance === surfaceInstance;
   const navigated = navigatedSurfaceInstance === surfaceInstance;
+
+  const onNavigateRef = useRef(onNavigate);
+  onNavigateRef.current = onNavigate;
 
   // One bridge per rendered document. srcDoc changing reloads the frame — and
   // therefore restarts the guest's handshake — so the old bridge is finished:
@@ -76,6 +86,7 @@ export function PluginSurfaceFrame({
       bridgeToken: launch?.bridge_token ?? "",
       issueId,
       onResize: fillHeight ? undefined : setHeight,
+      onNavigate: (issueRef) => onNavigateRef.current?.(issueRef),
     }),
     [installation.id, launch?.bridge_token, issueId, fillHeight],
   );

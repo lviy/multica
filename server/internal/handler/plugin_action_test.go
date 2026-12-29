@@ -12,7 +12,9 @@ import (
 	"testing"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/multica-ai/multica/server/internal/service"
 	"github.com/multica-ai/multica/server/internal/testutil"
+	"github.com/multica-ai/multica/server/pkg/plugincontract"
 	publicapiv1 "github.com/multica-ai/multica/server/pkg/publicapi/v1"
 )
 
@@ -436,4 +438,355 @@ func createIssueInForeignWorkspace(t *testing.T) string {
 		testPool.Exec(context.Background(), testutil.DeleteUserByID, ownerID)
 	})
 	return issueID
+}
+
+func TestPluginAgentsRequiresScopeAndListsVisibleAgents(t *testing.T) {
+	if testHandler == nil {
+		t.Skip("database not available")
+	}
+	noScopeInstall := installPluginForAction(t, []string{"issues:read"})
+	denied := httptest.NewRecorder()
+	testHandler.ListPluginAgents(denied, pluginActionRequest(http.MethodGet, "/v1/agents", noScopeInstall, nil, nil))
+	if denied.Code != http.StatusForbidden {
+		t.Fatalf("missing agents:read status=%d body=%s, want 403", denied.Code, denied.Body.String())
+	}
+
+	installationID := installPluginForAction(t, []string{"agents:read"})
+	ctx := context.Background()
+	runtimeID := dbfx.Runtime(t, "plugin-agents-rt")
+	publicAgentID := dbfx.Agent(t, "Studio Public Bot", runtimeID, testutil.Cols{
+		"visibility":      "workspace",
+		"permission_mode": "public_to",
+		"avatar_url":      "emoji:🤖",
+	})
+	dbfx.Insert(t, "agent_invocation_target", testutil.Cols{
+		"agent_id":    publicAgentID,
+		"target_type": "workspace",
+		"target_id":   testWorkspaceID,
+	})
+	memberScopedAgentID := dbfx.Agent(t, "Studio Member-Only Bot", runtimeID, testutil.Cols{
+		"visibility":      "workspace",
+		"permission_mode": "public_to",
+	})
+	dbfx.Insert(t, "agent_invocation_target", testutil.Cols{
+		"agent_id":    memberScopedAgentID,
+		"target_type": "member",
+		"target_id":   testUserID,
+	})
+	privateAgentID := dbfx.Agent(t, "Studio Private Bot", runtimeID, testutil.Cols{
+		"permission_mode": "private",
+	})
+	plainMemberID := dbfx.User(t, "Plain Studio Member", "plain-studio-"+publicAgentID+"@multica.test")
+	dbfx.Member(t, testWorkspaceID, plainMemberID, "member")
+	guestMemberID := dbfx.User(t, "Guest Studio User", "guest-studio-"+publicAgentID+"@multica.test")
+	dbfx.Member(t, testWorkspaceID, guestMemberID, "guest")
+
+	checkOnlyWorkspacePublic := func(label string, req *http.Request) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		testHandler.ListPluginAgents(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s: ListPluginAgents status=%d body=%s", label, rec.Code, rec.Body.String())
+		}
+		var body publicapiv1.AgentListResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatalf("%s: decode agents: %v", label, err)
+		}
+		foundPublic, foundMemberScoped, foundPrivate := false, false, false
+		for _, a := range body.Agents {
+			switch a.ID {
+			case publicAgentID:
+				foundPublic = true
+			case memberScopedAgentID:
+				foundMemberScoped = true
+			case privateAgentID:
+				foundPrivate = true
+			}
+		}
+		if !foundPublic {
+			t.Fatalf("%s: expected public agent %s in response: %+v", label, publicAgentID, body.Agents)
+		}
+		if foundMemberScoped {
+			t.Fatalf("%s: member-scoped agent %s leaked", label, memberScopedAgentID)
+		}
+		if foundPrivate {
+			t.Fatalf("%s: private agent %s leaked", label, privateAgentID)
+		}
+	}
+
+	// 1. Signed-in regular member sees only workspace-public agent.
+	memberReq := pluginActionRequest(http.MethodGet, "/v1/agents", installationID, nil, nil)
+	memberReq.Header.Set("X-User-ID", plainMemberID)
+	checkOnlyWorkspacePublic("plain member", memberReq)
+
+	// 2. Non-member plugin actor (mpi_ install token) also sees only workspace-public agent.
+	installToken, err := testHandler.PluginService.IssueInstallToken(ctx, parseUUID(installationID))
+	if err != nil {
+		t.Fatalf("issue install token: %v", err)
+	}
+	checkOnlyWorkspacePublic("mpi_ install token", pluginInstallTokenRequest(http.MethodGet, "/v1/agents", installToken, nil, nil))
+
+	// 3. Guest member is refused with 403 guest_not_allowed.
+	guestReq := pluginActionRequest(http.MethodGet, "/v1/agents", installationID, nil, nil)
+	guestReq.Header.Set("X-User-ID", guestMemberID)
+	guestRec := httptest.NewRecorder()
+	testHandler.ListPluginAgents(guestRec, guestReq)
+	if guestRec.Code != http.StatusForbidden || !strings.Contains(guestRec.Body.String(), "guest_not_allowed") {
+		t.Fatalf("guest /v1/agents status=%d body=%s, want 403 guest_not_allowed", guestRec.Code, guestRec.Body.String())
+	}
+}
+
+func TestPluginActiveTasksReturnsRoomsParticipantsAndRespectsPrivacy(t *testing.T) {
+	if testHandler == nil {
+		t.Skip("database not available")
+	}
+	noScopeInstall := installPluginForAction(t, []string{"issues:read"})
+	denied := httptest.NewRecorder()
+	testHandler.ListPluginActiveTasks(denied, pluginActionRequest(http.MethodGet, "/v1/tasks/active", noScopeInstall, nil, nil))
+	if denied.Code != http.StatusForbidden {
+		t.Fatalf("missing tasks:read status=%d body=%s, want 403", denied.Code, denied.Body.String())
+	}
+
+	installationID := installPluginForAction(t, []string{"tasks:read", "issues:read"})
+	withCallbackTokens(t)
+	ctx := context.Background()
+	runtimeID := dbfx.Runtime(t, "studio-active-rt")
+	runnerAgentID := dbfx.Agent(t, "Runner Bot", runtimeID, testutil.Cols{
+		"visibility":      "workspace",
+		"permission_mode": "public_to",
+	})
+	participantAgentID := dbfx.Agent(t, "Reviewer Bot", runtimeID, testutil.Cols{
+		"visibility":      "workspace",
+		"permission_mode": "public_to",
+	})
+	privateAgentID := dbfx.Agent(t, "Secret Private Runner", runtimeID, testutil.Cols{
+		"permission_mode": "private",
+	})
+	for _, aid := range []string{runnerAgentID, participantAgentID} {
+		dbfx.Insert(t, "agent_invocation_target", testutil.Cols{
+			"agent_id":    aid,
+			"target_type": "workspace",
+			"target_id":   testWorkspaceID,
+		})
+	}
+
+	issueID := createTestIssue(t, "Pixel studio active room", "in_progress", "high")
+	secondIssueID := createTestIssue(t, "Second studio room", "in_progress", "medium")
+	privateProjectID := dbfx.Project(t, "Secret Studio Project", testutil.Cols{
+		"status":     "in_progress",
+		"visibility": "private",
+	})
+	var privateIssueID string
+	if err := testPool.QueryRow(ctx,
+		`INSERT INTO issue (workspace_id, title, status, priority, project_id, creator_type, creator_id)
+		 VALUES ($1, 'Secret task', 'in_progress', 'none', $2, 'member', $3) RETURNING id`,
+		testWorkspaceID, privateProjectID, testUserID,
+	).Scan(&privateIssueID); err != nil {
+		t.Fatalf("seed private issue: %v", err)
+	}
+	chatSessionID := dbfx.ChatSession(t, runnerAgentID, testutil.Cols{"title": "Private chat"})
+	var autopilotID, autopilotRunID string
+	if err := testPool.QueryRow(ctx,
+		`INSERT INTO autopilot (workspace_id, title, assignee_id, execution_mode, created_by_type, created_by_id)
+		 VALUES ($1, 'Studio Autopilot', $2, 'create_issue', 'member', $3) RETURNING id`,
+		testWorkspaceID, runnerAgentID, testUserID,
+	).Scan(&autopilotID); err != nil {
+		t.Fatalf("seed autopilot: %v", err)
+	}
+	if err := testPool.QueryRow(ctx,
+		`INSERT INTO autopilot_run (autopilot_id, source, status)
+		 VALUES ($1, 'manual', 'running') RETURNING id`,
+		autopilotID,
+	).Scan(&autopilotRunID); err != nil {
+		t.Fatalf("seed autopilot run: %v", err)
+	}
+
+	runningTaskID := dbfx.Task(t, runnerAgentID, testutil.Cols{
+		"runtime_id": runtimeID,
+		"issue_id":   issueID,
+		"status":     "running",
+		"started_at": testutil.Raw("now()"),
+	})
+	secondTaskID := dbfx.Task(t, runnerAgentID, testutil.Cols{
+		"runtime_id": runtimeID,
+		"issue_id":   secondIssueID,
+		"status":     "running",
+		"started_at": testutil.Raw("now()"),
+	})
+	privateTaskID := dbfx.Task(t, runnerAgentID, testutil.Cols{
+		"runtime_id": runtimeID,
+		"issue_id":   privateIssueID,
+		"status":     "running",
+		"started_at": testutil.Raw("now()"),
+	})
+	privateAgentTaskID := dbfx.Task(t, privateAgentID, testutil.Cols{
+		"runtime_id": runtimeID,
+		"issue_id":   issueID,
+		"status":     "running",
+		"started_at": testutil.Raw("now()"),
+	})
+	chatTaskID := dbfx.Task(t, runnerAgentID, testutil.Cols{
+		"runtime_id":      runtimeID,
+		"chat_session_id": chatSessionID,
+		"status":          "running",
+		"started_at":      testutil.Raw("now()"),
+	})
+	autopilotTaskID := dbfx.Task(t, runnerAgentID, testutil.Cols{
+		"runtime_id":       runtimeID,
+		"issue_id":         issueID,
+		"autopilot_run_id": autopilotRunID,
+		"status":           "running",
+		"started_at":       testutil.Raw("now()"),
+	})
+	if _, err := testPool.Exec(ctx,
+		`INSERT INTO comment (issue_id, workspace_id, author_type, author_id, content, type)
+		 VALUES ($1, $2, 'agent', $3, 'reviewed!', 'comment')`,
+		issueID, testWorkspaceID, participantAgentID,
+	); err != nil {
+		t.Fatalf("seed participant comment: %v", err)
+	}
+	plainMemberID := dbfx.User(t, "Plain Active Member", "plain-active-"+runningTaskID+"@multica.test")
+	dbfx.Member(t, testWorkspaceID, plainMemberID, "member")
+	guestMemberID := dbfx.User(t, "Guest Active User", "guest-active-"+runningTaskID+"@multica.test")
+	dbfx.Member(t, testWorkspaceID, guestMemberID, "guest")
+	t.Cleanup(func() {
+		testPool.Exec(context.Background(), `DELETE FROM agent_task_queue WHERE id = $1`, autopilotTaskID)
+		testPool.Exec(context.Background(), `DELETE FROM autopilot_run WHERE id = $1`, autopilotRunID)
+		testPool.Exec(context.Background(), `DELETE FROM autopilot WHERE id = $1`, autopilotID)
+		testPool.Exec(context.Background(), `DELETE FROM comment WHERE issue_id = $1`, issueID)
+		testPool.Exec(context.Background(), `DELETE FROM issue WHERE id = $1`, privateIssueID)
+	})
+
+	assertVisibleRooms := func(label string, req *http.Request, expectSecondIssue bool) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		testHandler.ListPluginActiveTasks(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s: ListPluginActiveTasks status=%d body=%s", label, rec.Code, rec.Body.String())
+		}
+		var body publicapiv1.ActiveTaskListResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatalf("%s: decode active tasks: %v", label, err)
+		}
+		foundPublicTask, foundSecondTask := false, false
+		for _, task := range body.Tasks {
+			switch task.ID {
+			case runningTaskID:
+				foundPublicTask = true
+			case secondTaskID:
+				foundSecondTask = true
+			case privateTaskID:
+				t.Fatalf("%s: private project task leaked: %+v", label, task)
+			case privateAgentTaskID:
+				t.Fatalf("%s: private agent task leaked: %+v", label, task)
+			case chatTaskID:
+				t.Fatalf("%s: chat task leaked: %+v", label, task)
+			case autopilotTaskID:
+				t.Fatalf("%s: autopilot task leaked: %+v", label, task)
+			}
+			if task.IssueID == privateIssueID {
+				t.Fatalf("%s: private issue task leaked: %+v", label, task)
+			}
+		}
+		if !foundPublicTask {
+			t.Fatalf("%s: expected running task %s in response: %+v", label, runningTaskID, body.Tasks)
+		}
+		if expectSecondIssue != foundSecondTask {
+			t.Fatalf("%s: secondTaskID presence=%v, want %v", label, foundSecondTask, expectSecondIssue)
+		}
+		var foundIssue *publicapiv1.ActiveTaskIssue
+		for i := range body.Issues {
+			if body.Issues[i].ID == privateIssueID {
+				t.Fatalf("%s: private project issue leaked: %+v", label, body.Issues[i])
+			}
+			if body.Issues[i].ID == issueID {
+				foundIssue = &body.Issues[i]
+			}
+		}
+		if foundIssue == nil {
+			t.Fatalf("%s: expected active issue %s in response: %+v", label, issueID, body.Issues)
+		}
+		hasRunner, hasParticipant := false, false
+		for _, aid := range foundIssue.ParticipantAgentIDs {
+			if aid == privateAgentID {
+				t.Fatalf("%s: private agent %s leaked into participant_agent_ids", label, privateAgentID)
+			}
+			if aid == runnerAgentID {
+				hasRunner = true
+			}
+			if aid == participantAgentID {
+				hasParticipant = true
+			}
+		}
+		if !hasRunner || !hasParticipant {
+			t.Fatalf("%s: participant_agent_ids = %v, want both %s and %s", label, foundIssue.ParticipantAgentIDs, runnerAgentID, participantAgentID)
+		}
+	}
+
+	// 1. Plain member session request.
+	memberReq := pluginActionRequest(http.MethodGet, "/v1/tasks/active", installationID, nil, nil)
+	memberReq.Header.Set("X-User-ID", plainMemberID)
+	assertVisibleRooms("plain member", memberReq, true)
+
+	// 2. Non-member plugin install token (mpi_) must hide private projects & private agents.
+	installToken, err := testHandler.PluginService.IssueInstallToken(ctx, parseUUID(installationID))
+	if err != nil {
+		t.Fatalf("issue install token: %v", err)
+	}
+	assertVisibleRooms("mpi_ install token", pluginInstallTokenRequest(http.MethodGet, "/v1/tasks/active", installToken, nil, nil), true)
+
+	// 3. Event callback token (mpc_ with IssueScope) narrows to issueID and hides private data.
+	installation, err := testHandler.PluginService.InstallationForWorkspace(ctx, parseUUID(testWorkspaceID), installationID)
+	if err != nil {
+		t.Fatalf("load installation: %v", err)
+	}
+	eventToken, err := testHandler.PluginService.Callbacks.Issue(ctx, service.HookInvocation{
+		Installation: installation,
+		Hook:         plugincontract.Hook{Key: "on-issue"},
+		Trigger:      plugincontract.TriggerEvent,
+		Actor:        service.HookActor{Type: "plugin"},
+		IssueID:      parseUUID(issueID),
+	})
+	if err != nil {
+		t.Fatalf("issue event callback token: %v", err)
+	}
+	assertVisibleRooms("mpc_ event callback", pluginInstallTokenRequest(http.MethodGet, "/v1/tasks/active", eventToken, nil, nil), false)
+
+	// 4. Guest member is refused with 403 guest_not_allowed.
+	guestReq := pluginActionRequest(http.MethodGet, "/v1/tasks/active", installationID, nil, nil)
+	guestReq.Header.Set("X-User-ID", guestMemberID)
+	guestRec := httptest.NewRecorder()
+	testHandler.ListPluginActiveTasks(guestRec, guestReq)
+	if guestRec.Code != http.StatusForbidden || !strings.Contains(guestRec.Body.String(), "guest_not_allowed") {
+		t.Fatalf("guest /v1/tasks/active status=%d body=%s, want 403 guest_not_allowed", guestRec.Code, guestRec.Body.String())
+	}
+
+	// 5. tasks:read without issues:read returns empty issues[] while still filtering private-project tasks.
+	tasksOnlyInstall := installPluginForAction(t, []string{"tasks:read"})
+	tasksOnlyReq := pluginActionRequest(http.MethodGet, "/v1/tasks/active", tasksOnlyInstall, nil, nil)
+	tasksOnlyReq.Header.Set("X-User-ID", plainMemberID)
+	tasksOnlyRec := httptest.NewRecorder()
+	testHandler.ListPluginActiveTasks(tasksOnlyRec, tasksOnlyReq)
+	if tasksOnlyRec.Code != http.StatusOK {
+		t.Fatalf("tasks:read-only status=%d body=%s", tasksOnlyRec.Code, tasksOnlyRec.Body.String())
+	}
+	var tasksOnlyBody publicapiv1.ActiveTaskListResponse
+	if err := json.Unmarshal(tasksOnlyRec.Body.Bytes(), &tasksOnlyBody); err != nil {
+		t.Fatalf("decode tasks:read-only response: %v", err)
+	}
+	if len(tasksOnlyBody.Issues) != 0 {
+		t.Fatalf("tasks:read-only returned %d issues, want 0", len(tasksOnlyBody.Issues))
+	}
+	foundInTasksOnly := false
+	for _, task := range tasksOnlyBody.Tasks {
+		if task.ID == privateTaskID || task.IssueID == privateIssueID {
+			t.Fatalf("tasks:read-only leaked private project task: %+v", task)
+		}
+		if task.ID == runningTaskID {
+			foundInTasksOnly = true
+		}
+	}
+	if !foundInTasksOnly {
+		t.Fatalf("tasks:read-only missing running task %s: %+v", runningTaskID, tasksOnlyBody.Tasks)
+	}
 }

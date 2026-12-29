@@ -93,6 +93,16 @@ describe("resolveTabPresentation — direct resources", () => {
       title: { kind: "text", text: "Gmail" },
     });
     expect(present("/acme/apps/gmail").title).toEqual({ kind: "tab", tabKey: "app" });
+    expect(
+      present("/acme/plugins/inst-1/studio", { pluginPage: { name: "工作室" } }),
+    ).toEqual({
+      visual: { kind: "icon", icon: "Plug" },
+      title: { kind: "text", text: "工作室" },
+    });
+    expect(present("/acme/plugins/inst-1/studio")).toEqual({
+      visual: { kind: "icon", icon: "Plug" },
+      title: { kind: "tab", tabKey: "plugin" },
+    });
     expect(present("/acme/runtimes/m1", { machine: { name: "Mac Studio" } })).toEqual({
       visual: { kind: "icon", icon: "Monitor" },
       title: { kind: "text", text: "Mac Studio" },

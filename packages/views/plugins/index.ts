@@ -7,6 +7,7 @@ export {
 } from "./plugin-sidebar-dock";
 export type { PluginSidebarTarget, SidebarDockSide, SidebarDockState } from "./plugin-sidebar-dock";
 export { PluginSurfaceFrame } from "./plugin-surface-frame";
+export { PluginWorkspacePage } from "./plugin-workspace-page";
 export { buildSurfaceFrameDocument } from "./surface-document";
 export {
   PluginHookMenuItems,

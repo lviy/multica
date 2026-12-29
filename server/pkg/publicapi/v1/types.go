@@ -104,3 +104,43 @@ type StorageValueResponse struct {
 type PutStorageValueRequest struct {
 	Value string `json:"value"`
 }
+
+// Agent is the privacy-safe public display summary of a workspace agent.
+type Agent struct {
+	ID        string  `json:"id"`
+	Name      string  `json:"name"`
+	AvatarURL *string `json:"avatar_url"`
+}
+
+type AgentListResponse struct {
+	Agents []Agent `json:"agents"`
+}
+
+// ActiveTask is one currently active (running/dispatched/queued/waiting) issue
+// task visible to the caller.
+type ActiveTask struct {
+	ID        string  `json:"id"`
+	AgentID   string  `json:"agent_id"`
+	IssueID   string  `json:"issue_id"`
+	Status    string  `json:"status"`
+	StartedAt *string `json:"started_at"`
+	CreatedAt string  `json:"created_at"`
+}
+
+// ActiveTaskIssue summarizes an issue that currently has active agent work,
+// together with all visible agents participating in that issue.
+type ActiveTaskIssue struct {
+	ID                  string   `json:"id"`
+	Identifier          string   `json:"identifier"`
+	Title               string   `json:"title"`
+	Status              string   `json:"status"`
+	Priority            string   `json:"priority"`
+	AssigneeType        *string  `json:"assignee_type"`
+	AssigneeID          *string  `json:"assignee_id"`
+	ParticipantAgentIDs []string `json:"participant_agent_ids"`
+}
+
+type ActiveTaskListResponse struct {
+	Tasks  []ActiveTask      `json:"tasks"`
+	Issues []ActiveTaskIssue `json:"issues"`
+}

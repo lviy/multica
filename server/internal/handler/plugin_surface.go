@@ -41,7 +41,8 @@ type pluginSurfaceLaunchClaims struct {
 }
 
 type pluginSurfaceLaunch struct {
-	URL         string `json:"url"`
+	URL         string `json:"url,omitempty"`
+	Document    string `json:"document,omitempty"`
 	BridgeToken string `json:"bridge_token"`
 	Version     string `json:"version"`
 	Digest      string `json:"digest"`
@@ -146,25 +147,30 @@ func (h *Handler) openPluginSurfaceToken(token string) (pluginSurfaceLaunchClaim
 	return claims, nil
 }
 
-// GetPluginSurfaceLaunch returns no executable bytes. It mints one short-lived
-// hosted URL plus the proof that exact document must present to the exact frame
-// which requested it.
+// GetPluginSurfaceLaunch returns a short-lived launch descriptor for one
+// surface: either a hosted URL on the dedicated content origin (default) or,
+// when MULTICA_PLUGIN_SURFACE_INLINE=true for single-HTTPS-domain self-hosts,
+// the sandboxed HTML document with an embedded <meta> CSP to mount via srcdoc.
 func (h *Handler) GetPluginSurfaceLaunch(w http.ResponseWriter, r *http.Request) {
 	if !h.requirePluginsV1(w, r) {
 		return
 	}
-	if strings.TrimSpace(h.cfg.PluginSurfaceOrigin) == "" || h.PluginSurfaceTokens == nil {
-		writeFeatureDisabled(w, "plugin_surfaces_not_configured", "Plugin surfaces are unavailable: MULTICA_PLUGIN_SURFACE_ORIGIN and MULTICA_PLUGIN_SECRET_KEY must be configured")
-		return
-	}
-	origin, err := parsePluginSurfaceOrigin(h.cfg.PluginSurfaceOrigin)
-	if err != nil {
-		writeErrorCode(w, http.StatusInternalServerError, "plugin_surfaces_misconfigured", "Plugin surfaces require a valid MULTICA_PLUGIN_SURFACE_ORIGIN")
-		return
-	}
-	if !h.pluginSurfaceOriginIsDedicated(origin) {
-		writeErrorCode(w, http.StatusInternalServerError, "plugin_surfaces_misconfigured", "Plugin surfaces require a dedicated content origin separate from the app and API origins")
-		return
+	var origin *url.URL
+	if !h.cfg.PluginSurfaceInline {
+		if strings.TrimSpace(h.cfg.PluginSurfaceOrigin) == "" || h.PluginSurfaceTokens == nil {
+			writeFeatureDisabled(w, "plugin_surfaces_not_configured", "Plugin surfaces are unavailable: MULTICA_PLUGIN_SURFACE_ORIGIN and MULTICA_PLUGIN_SECRET_KEY must be configured")
+			return
+		}
+		var err error
+		origin, err = parsePluginSurfaceOrigin(h.cfg.PluginSurfaceOrigin)
+		if err != nil {
+			writeErrorCode(w, http.StatusInternalServerError, "plugin_surfaces_misconfigured", "Plugin surfaces require a valid MULTICA_PLUGIN_SURFACE_ORIGIN")
+			return
+		}
+		if !h.pluginSurfaceOriginIsDedicated(origin) {
+			writeErrorCode(w, http.StatusInternalServerError, "plugin_surfaces_misconfigured", "Plugin surfaces require a dedicated content origin separate from the app and API origins")
+			return
+		}
 	}
 
 	workspaceID, ok := parseUUIDOrBadRequest(w, workspaceIDFromURL(r, "id"), "workspace_id")
@@ -180,6 +186,9 @@ func (h *Handler) GetPluginSurfaceLaunch(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusForbidden, "this Plugin is disabled")
 		return
 	}
+	if synced, syncErr := h.PluginService.SyncLocalInstallation(r.Context(), installation); syncErr == nil {
+		installation = synced
+	}
 	script, err := h.PluginService.SurfaceScript(r.Context(), installation, chi.URLParam(r, "surfaceKey"))
 	if err != nil {
 		writePluginError(w, err, "failed to load the Plugin surface")
@@ -188,6 +197,21 @@ func (h *Handler) GetPluginSurfaceLaunch(w http.ResponseWriter, r *http.Request)
 	challenge, err := randomPluginSurfaceChallenge()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to create the Plugin surface launch")
+		return
+	}
+	w.Header().Set("Cache-Control", "private, no-store")
+	if h.cfg.PluginSurfaceInline {
+		var scopes []string
+		if err := json.Unmarshal(installation.GrantedScopes, &scopes); err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to create the Plugin surface launch")
+			return
+		}
+		writeJSON(w, http.StatusOK, pluginSurfaceLaunch{
+			Document:    buildPluginSurfaceDocument(script.Code, challenge, pluginSurfaceCSP(scopes)),
+			BridgeToken: challenge,
+			Version:     script.Version,
+			Digest:      script.Digest,
+		})
 		return
 	}
 	claims := pluginSurfaceLaunchClaims{
@@ -204,7 +228,6 @@ func (h *Handler) GetPluginSurfaceLaunch(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusInternalServerError, "failed to create the Plugin surface launch")
 		return
 	}
-	w.Header().Set("Cache-Control", "private, no-store")
 	writeJSON(w, http.StatusOK, pluginSurfaceLaunch{
 		URL:         origin.String() + "/plugin-surfaces/" + token,
 		BridgeToken: challenge,
@@ -256,7 +279,7 @@ func (h *Handler) ServePluginSurface(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	document := buildPluginSurfaceDocument(script.Code, claims.Challenge)
+	document := buildPluginSurfaceDocument(script.Code, claims.Challenge, "")
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "private, no-store")
 	w.Header().Set("Referrer-Policy", "no-referrer")
@@ -296,8 +319,12 @@ func pluginSurfaceCSP(scopes []string) string {
 	}, "; ")
 }
 
-func buildPluginSurfaceDocument(code, challenge string) string {
+func buildPluginSurfaceDocument(code, challenge, metaCSP string) string {
 	encodedCode := base64.StdEncoding.EncodeToString([]byte(code))
+	cspTag := ""
+	if metaCSP != "" {
+		cspTag = "\n<meta http-equiv=\"Content-Security-Policy\" content=\"" + html.EscapeString(metaCSP) + "\">"
+	}
 	bootstrap := fmt.Sprintf(`(function () {
   var challenge = %s;
   var codeElement = document.getElementById("multica-surface-code");
@@ -343,7 +370,7 @@ func buildPluginSurfaceDocument(code, challenge string) string {
 
 	return `<!doctype html>
 <html>
-<head>
+<head>` + cspTag + `
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <style>

@@ -153,6 +153,11 @@ import {
   V1_UNREAD_DOT_SLOT_CLASS,
 } from "./rail-styles";
 import { RailWorkspaces } from "./rail-workspaces";
+import {
+  pluginWorkspacePageKey,
+  resolvePluginSurfaceIcon,
+  useWorkspacePluginPages,
+} from "../plugins/plugin-workspace-page";
 import { RealtimeConnectionStatus } from "./realtime-status";
 import { RuntimeQuotaStatus } from "../runtimes/components/runtime-quota-popover";
 import { V1SettingsSidebar } from "./v1-settings-sidebar";
@@ -1200,6 +1205,7 @@ function V1WorkspaceSidebarContent({
   const onInbox = isPathWithin(pathname, p.inbox());
   const onDocs = isPathWithin(pathname, p.docs());
   const onAutomation = isPathWithin(pathname, p.autopilots());
+  const pluginPages = useWorkspacePluginPages(wsId, guest);
   const onChat = isPathWithin(pathname, p.chat());
   const onDirectory = isPathWithin(pathname, p.agents()) || isPathWithin(pathname, p.squads());
   const chatUnread = useChatUnreadCount(memberWsId, onChat);
@@ -1896,6 +1902,19 @@ function V1WorkspaceSidebarContent({
               onContextMenu={(event) => openSidebarMenu(event, { kind: "top", item: "automation" })}
             />
           ) : null}
+          {wsId && !layoutLoading && !guest && pluginPages.map((target) => {
+            const href = p.pluginPage(target.installation.id, target.surface.key);
+            const active = pathname === href || pathname.startsWith(`${href}/`);
+            return (
+              <TopNavRow
+                key={pluginWorkspacePageKey(target)}
+                href={href}
+                icon={resolvePluginSurfaceIcon(target.surface.icon)}
+                label={target.surface.name}
+                active={active}
+              />
+            );
+          })}
         </ul>
 
         {!layoutLoading && readySections(orderedSections, hiddenSectionSet, {
@@ -2222,6 +2241,7 @@ function V1CollapsedRailContent({
   const onIssues = isV1IssuesPath(pathname, p);
   const onDocs = isPathWithin(pathname, p.docs());
   const onAutomation = isPathWithin(pathname, p.autopilots());
+  const pluginPages = useWorkspacePluginPages(wsId, guest);
   const onChat = isPathWithin(pathname, p.chat());
   const onDirectory = isPathWithin(pathname, p.agents()) || isPathWithin(pathname, p.squads());
   const chatUnread = useChatUnreadCount(memberWsId, onChat);
@@ -2557,6 +2577,23 @@ function V1CollapsedRailContent({
             </AppLink>
           </TooltipHint>
         ) : null}
+        {wsId && !layoutLoading && !guest && pluginPages.map((target) => {
+          const href = p.pluginPage(target.installation.id, target.surface.key);
+          const Icon = resolvePluginSurfaceIcon(target.surface.icon);
+          const active = pathname === href || pathname.startsWith(`${href}/`);
+          return (
+            <TooltipHint key={pluginWorkspacePageKey(target)} label={target.surface.name} side="right">
+              <AppLink
+                href={href}
+                aria-label={target.surface.name}
+                aria-current={active ? "page" : undefined}
+                className={railItemClass(active)}
+              >
+                <Icon aria-hidden="true" className="size-[16px]" />
+              </AppLink>
+            </TooltipHint>
+          );
+        })}
 
         {!layoutLoading && readySections(orderedRailSections, hiddenSectionSet, {
           pinned: pins.isLoading,

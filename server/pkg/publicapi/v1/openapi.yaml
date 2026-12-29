@@ -26,6 +26,21 @@ paths:
                 $ref: "#/components/schemas/Context"
         default:
           $ref: "#/components/responses/Problem"
+  /agents:
+    get:
+      operationId: listAgents
+      summary: List visible non-archived workspace agents
+      x-multica-contract: shared_resource
+      x-multica-scope: agents:read
+      responses:
+        "200":
+          description: Agents
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AgentListResponse"
+        default:
+          $ref: "#/components/responses/Problem"
   /issues/{issue_ref}:
     parameters:
       - $ref: "#/components/parameters/IssueRef"
@@ -106,6 +121,27 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Comment"
+        default:
+          $ref: "#/components/responses/Problem"
+  /tasks/active:
+    get:
+      operationId: listActiveTasks
+      summary: List currently active workspace issue tasks and participating agents
+      description: >-
+        Returns active (running, dispatched, queued, waiting_local_directory)
+        issue tasks for agents and projects visible to the caller. Private chat
+        tasks are excluded. When the installation also holds issues:read, each
+        referenced issue is returned with its summary and visible participating
+        agent ids.
+      x-multica-contract: shared_resource
+      x-multica-scope: tasks:read
+      responses:
+        "200":
+          description: Active tasks
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ActiveTaskListResponse"
         default:
           $ref: "#/components/responses/Problem"
   /tasks/{task_id}/messages:
@@ -480,3 +516,54 @@ components:
       required: [value]
       properties:
         value: { type: string, maxLength: 102400 }
+    Agent:
+      type: object
+      required: [id, name, avatar_url]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        avatar_url: { type: [string, "null"] }
+    AgentListResponse:
+      type: object
+      required: [agents]
+      properties:
+        agents:
+          type: array
+          items:
+            $ref: "#/components/schemas/Agent"
+    ActiveTask:
+      type: object
+      required: [id, agent_id, issue_id, status, started_at, created_at]
+      properties:
+        id: { type: string }
+        agent_id: { type: string }
+        issue_id: { type: string }
+        status: { type: string }
+        started_at: { type: [string, "null"], format: date-time }
+        created_at: { type: string, format: date-time }
+    ActiveTaskIssue:
+      type: object
+      required: [id, identifier, title, status, priority, assignee_type, assignee_id, participant_agent_ids]
+      properties:
+        id: { type: string }
+        identifier: { type: string }
+        title: { type: string }
+        status: { type: string }
+        priority: { type: string }
+        assignee_type: { type: [string, "null"] }
+        assignee_id: { type: [string, "null"] }
+        participant_agent_ids:
+          type: array
+          items: { type: string }
+    ActiveTaskListResponse:
+      type: object
+      required: [tasks, issues]
+      properties:
+        tasks:
+          type: array
+          items:
+            $ref: "#/components/schemas/ActiveTask"
+        issues:
+          type: array
+          items:
+            $ref: "#/components/schemas/ActiveTaskIssue"

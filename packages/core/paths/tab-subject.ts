@@ -39,6 +39,8 @@ export type TabSubject =
   | { kind: "docFolder"; id: string }
   /** One app's page, addressed by its toolkit slug. */
   | { kind: "app"; slug: string }
+  /** A plugin workspace page, addressed by installation id and surface key. */
+  | { kind: "pluginPage"; installationId: string; surfaceKey: string }
   /** A runtime machine detail. */
   | { kind: "machine"; machineId: string }
   /** A runtime nested under a machine. */
@@ -136,6 +138,10 @@ export function parseTabSubject(url: string): TabSubject {
       return id ? { kind: "skill", id } : { kind: "page", page: "skills" };
     case "apps":
       return id ? { kind: "app", slug: id } : { kind: "page", page: "apps" };
+    case "plugins":
+      return id && segments[3]
+        ? { kind: "pluginPage", installationId: id, surfaceKey: segments[3] }
+        : { kind: "unknown" };
     case "settings":
       return { kind: "page", page: "settings" };
     case "attachments":
@@ -180,6 +186,8 @@ export function tabSubjectKey(subject: TabSubject): string {
       return `docFolder:${subject.id}`;
     case "app":
       return `app:${subject.slug}`;
+    case "pluginPage":
+      return `pluginPage:${subject.installationId}:${subject.surfaceKey}`;
     case "machine":
       return `machine:${subject.machineId}`;
     case "runtime":

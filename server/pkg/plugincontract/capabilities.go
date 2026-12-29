@@ -29,11 +29,12 @@ func HostCapabilities() Capabilities {
 	return Capabilities{
 		// issue_panel mounts in PluginPanelSection; modal opens from a manual
 		// hook action; sidebar_panel mounts in PluginSidebarDock on the
-		// workspace canvas edge.
+		// workspace canvas edge; workspace_page mounts as a left-rail page.
 		SurfaceTypes: map[string]bool{
-			SurfaceIssuePanel:   true,
-			SurfaceSidebarPanel: true,
-			SurfaceModal:        true,
+			SurfaceIssuePanel:    true,
+			SurfaceSidebarPanel:  true,
+			SurfaceWorkspacePage: true,
+			SurfaceModal:         true,
 		},
 		// The agent trigger is not a call site the host drives: the hook is
 		// offered to an agent as an MCP tool and the agent decides. The

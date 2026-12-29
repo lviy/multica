@@ -233,7 +233,7 @@ func TestPluginSurfaceCSPComesOnlyFromGrantedNetScopes(t *testing.T) {
 
 func TestPluginSurfaceDocumentHidesBootstrapProofBeforePluginCode(t *testing.T) {
 	code := `const html = "</script><script>alert(1)</script>";`
-	document := buildPluginSurfaceDocument(code, "bridge-proof")
+	document := buildPluginSurfaceDocument(code, "bridge-proof", "")
 	if strings.Contains(document, "alert(1)") || strings.Contains(document, `"</script>`) {
 		t.Fatal("plugin source escaped its inert base64 element")
 	}
@@ -256,5 +256,10 @@ func TestPluginSurfaceDocumentHidesBootstrapProofBeforePluginCode(t *testing.T) 
 	}
 	if strings.Index(document, `window.addEventListener("error", reportSurfaceError)`) > strings.Index(document, "document.body.appendChild(plugin)") {
 		t.Fatal("plugin code runs before browser error reporting is armed")
+	}
+
+	inlineDoc := buildPluginSurfaceDocument(code, "bridge-proof", pluginSurfaceCSP([]string{"issues:read"}))
+	if !strings.Contains(inlineDoc, `<meta http-equiv="Content-Security-Policy" content="default-src &#39;none&#39;`) {
+		t.Fatalf("inline surface document missing meta CSP: %s", inlineDoc)
 	}
 }
