@@ -7,6 +7,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/multica-ai/multica/server/internal/auth"
 	"github.com/multica-ai/multica/server/internal/projectaccess"
 	"github.com/multica-ai/multica/server/internal/util"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
@@ -45,6 +46,7 @@ func memberMayInvokeAgent(ctx context.Context, queries *db.Queries, agent db.Age
 		WorkspaceID: workspaceID,
 	}); {
 	case err == nil:
+		member.Role = auth.CapPeerMemberRole(ctx, userID, member.Role)
 		// Guests never run agents (MUL-9420).
 		if projectaccess.IsGuestRole(member.Role) {
 			return false, nil

@@ -3,6 +3,7 @@ package daemon
 import (
 	"encoding/json"
 
+	"github.com/multica-ai/multica/server/internal/daemon/execenv"
 	"github.com/multica-ai/multica/server/internal/runtimeapps"
 	"github.com/multica-ai/multica/server/pkg/protocol"
 	"github.com/multica-ai/multica/server/pkg/remotemcp"
@@ -42,6 +43,31 @@ type RepoData struct {
 	Description string   `json:"description,omitempty"`
 	Ref         string   `json:"ref,omitempty"`
 	SparsePaths []string `json:"sparse_paths,omitempty"`
+}
+
+// PeerWorkspaceBrief mirrors the claim payload's read-only remote Lab summary.
+// It deliberately carries no mount ID or credential material.
+type PeerWorkspaceBrief struct {
+	Slug        string `json:"slug"`
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+	Origin      string `json:"origin,omitempty"`
+}
+
+func convertPeerWorkspacesForEnv(workspaces []PeerWorkspaceBrief) []execenv.PeerWorkspaceForEnv {
+	if len(workspaces) == 0 {
+		return nil
+	}
+	converted := make([]execenv.PeerWorkspaceForEnv, 0, len(workspaces))
+	for _, workspace := range workspaces {
+		converted = append(converted, execenv.PeerWorkspaceForEnv{
+			Slug:        workspace.Slug,
+			Name:        workspace.Name,
+			Description: workspace.Description,
+			Origin:      workspace.Origin,
+		})
+	}
+	return converted
 }
 
 // ProjectResourceData mirrors handler.ProjectResourceData — a single project
@@ -119,6 +145,7 @@ type Task struct {
 	ConnectedApps                 []ConnectedAppData     `json:"connected_apps,omitempty"`     // per-run app capabilities mounted through runtime MCP overlays
 	AppsGatewayToken              string                 `json:"apps_gateway_token,omitempty"` // task-scoped run token minted for daemon-managed CLI app auth sidecars
 	Repos                         []RepoData             `json:"repos,omitempty"`
+	PeerWorkspaces                []PeerWorkspaceBrief   `json:"peer_workspaces,omitempty"`
 	ProjectID                     string                 `json:"project_id,omitempty"`              // active project for this task, when present
 	ProjectTitle                  string                 `json:"project_title,omitempty"`           // human-readable project title for context injection
 	ProjectDescription            string                 `json:"project_description,omitempty"`     // durable project-level context injected into the brief

@@ -8,20 +8,23 @@ import type { ReactNode } from "react";
 import { setApiInstance } from "../api";
 import type { ApiClient } from "../api/client";
 import { defaultStorage } from "../platform/storage";
-import type { Workspace, WorkspaceMcpServer } from "../types";
+import type { PeerMount, Workspace, WorkspaceMcpServer } from "../types";
 import { forgetLocalSearchIndex } from "../search-index/instance";
 import {
+  useConnectPeerMount,
   useCreateWorkspace,
   useDeleteWorkspace,
+  useDisconnectPeerMount,
   useLeaveWorkspace,
   useSetWorkspacePinned,
+  useUpdatePeerMount,
   useUpdateWorkspaceMcpServer,
 } from "./mutations";
 
 vi.mock("../search-index/instance", () => ({
   forgetLocalSearchIndex: vi.fn(async () => undefined),
 }));
-import { agentMcpServersOptions, workspaceKeys } from "./queries";
+import { agentMcpServersOptions, peerKeys, workspaceKeys } from "./queries";
 import {
   isWorkspaceDeletePending,
   unmarkWorkspaceDeletePending,
@@ -412,6 +415,62 @@ describe("useSetWorkspacePinned", () => {
     setWorkspacePinned.mockRejectedValueOnce(new Error("failed"));
     await act(async () => { await expect(result.current.mutateAsync({ workspaceId: "second", pinned: false })).rejects.toThrow("failed"); });
     expect(qc.getQueryData<Workspace[]>(workspaceKeys.list())?.[0]?.pinned_at).toBe("2026-03-01T00:00:00Z");
+    expect(qc.getQueryState(workspaceKeys.list())?.isInvalidated).toBe(true);
+    qc.clear();
+  });
+});
+
+describe("peer mount mutations", () => {
+  const mount: PeerMount = {
+    id: "mount-1",
+    remote_server_url: "https://host.example",
+    remote_workspace_id: "remote-id",
+    remote_workspace_slug: "remote-lab",
+    local_slug: "remote-lab",
+    remote_workspace_name: "Remote Lab",
+    remote_issue_prefix: "REM",
+    remote_description: null,
+    remote_avatar_url: null,
+    role: "member",
+    access_mode: "read_only",
+    allow_agent_read: false,
+    status: "connected",
+    last_error: null,
+    created_at: "2026-01-01T00:00:00Z",
+    updated_at: "2026-01-01T00:00:00Z",
+  };
+
+  it("refreshes mount and workspace caches through connect, update, and disconnect", async () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const connectPeerMount = vi.fn().mockResolvedValue(mount);
+    const updatePeerMount = vi.fn().mockResolvedValue({ ...mount, allow_agent_read: true });
+    const disconnectPeerMount = vi.fn().mockResolvedValue(undefined);
+    setApiInstance({ connectPeerMount, updatePeerMount, disconnectPeerMount } as unknown as ApiClient);
+    qc.setQueryData(workspaceKeys.list(), [makeWorkspace("local-id", "local")]);
+    const { result } = renderHook(() => ({
+      connect: useConnectPeerMount(),
+      update: useUpdatePeerMount(),
+      disconnect: useDisconnectPeerMount(),
+    }), { wrapper: createWrapper(qc) });
+
+    await act(async () => {
+      await result.current.connect.mutateAsync({ pairing_code: "mpeer1_code", allow_agent_read: false });
+    });
+    expect(connectPeerMount).toHaveBeenCalledWith({ pairing_code: "mpeer1_code", allow_agent_read: false });
+    expect(qc.getQueryData<PeerMount[]>(peerKeys.mounts())).toEqual([mount]);
+    expect(qc.getQueryState(workspaceKeys.list())?.isInvalidated).toBe(true);
+
+    await act(async () => {
+      await result.current.update.mutateAsync({ mountId: mount.id, allow_agent_read: true });
+    });
+    expect(updatePeerMount).toHaveBeenCalledWith(mount.id, { allow_agent_read: true });
+    expect(qc.getQueryData<PeerMount[]>(peerKeys.mounts())?.[0]?.allow_agent_read).toBe(true);
+
+    await act(async () => {
+      await result.current.disconnect.mutateAsync(mount.id);
+    });
+    expect(disconnectPeerMount).toHaveBeenCalledWith(mount.id);
+    expect(qc.getQueryData<PeerMount[]>(peerKeys.mounts())).toEqual([]);
     expect(qc.getQueryState(workspaceKeys.list())?.isInvalidated).toBe(true);
     qc.clear();
   });

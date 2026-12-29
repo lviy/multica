@@ -9721,6 +9721,7 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 	}
 	if !isQuickCreate {
 		taskCtx.Repos = convertReposForEnv(task.Repos)
+		taskCtx.PeerWorkspaces = convertPeerWorkspacesForEnv(task.PeerWorkspaces)
 		taskCtx.ProjectID = task.ProjectID
 		taskCtx.ProjectTitle = task.ProjectTitle
 		taskCtx.ProjectDescription = task.ProjectDescription

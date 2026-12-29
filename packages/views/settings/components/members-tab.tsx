@@ -129,6 +129,7 @@ import { formatStripeMinorAmount } from "./billing-format";
 import { PaidFeatureNotice, usePaidFeatureErrorMessage } from "../../billing";
 import { LAUNCH_TRIAL_DAYS, useStartTrialAction } from "../../billing/launch-offer";
 import { GuestProjectsDialog, GuestProjectsField, useShareableProjects } from "./guest-projects";
+import { PeerSharingSection } from "./peer-sharing-section";
 import {
   isSingleSeatInvitePreview,
   purchasedSeatIsReadyForInvitation,
@@ -1756,6 +1757,10 @@ export function MembersTab() {
           </div>
         )}
       </section>
+
+      {canManageWorkspace && workspace && !workspace.is_peer ? (
+        <PeerSharingSection key={workspace.id} workspaceId={workspace.id} />
+      ) : null}
 
       <Dialog
         open={inviteOpen && canManageWorkspace}

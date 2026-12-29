@@ -5,6 +5,7 @@ import (
 	"errors"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/multica-ai/multica/server/internal/auth"
 	"github.com/multica-ai/multica/server/internal/middleware"
 	"github.com/multica-ai/multica/server/internal/projectaccess"
 	"github.com/multica-ai/multica/server/internal/util"
@@ -105,5 +106,10 @@ func member(ctx context.Context, q *db.Queries, userID, workspaceID string) (db.
 	}
 	// A machine credential authenticates as its owner; its role is capped at
 	// what the people behind it could do.
-	return middleware.CapMachineRole(ctx, q, m)
+	m, err = middleware.CapMachineRole(ctx, q, m)
+	if err != nil {
+		return m, err
+	}
+	m.Role = auth.CapPeerMemberRole(ctx, userID, m.Role)
+	return m, nil
 }

@@ -190,7 +190,48 @@
     "copy_workspace_link": "Copiar link do espaço de trabalho",
     "workspace_meta_one": "{{slug}} · {{count}} membro",
     "workspace_meta_other": "{{slug}} · {{count}} membros",
-    "docs": "Docs"
+    "docs": "Docs",
+    "peer": {
+      "badge": "P2P",
+      "connect_entry": "Conectar Lab remoto",
+      "title": "Labs remotos",
+      "description": "Monte um Lab de outra instância Multica sem copiar seus dados.",
+      "connect_tab": "Conectar novo Lab",
+      "connected_tab": "Labs conectados",
+      "pairing_code_label": "Código de pareamento",
+      "pairing_code_placeholder": "mpeer1_...",
+      "local_slug_label": "Slug local (opcional)",
+      "local_slug_placeholder": "Usa o slug remoto por padrão",
+      "allow_agent_read_label": "Permitir leitura de contexto por agentes locais",
+      "allow_agent_read_description": "Agentes desta instância podem ler este Lab remoto pelo gateway local somente leitura. Nenhum token remoto é compartilhado.",
+      "connect": "Conectar",
+      "connecting": "Conectando...",
+      "connected_success": "Conectado a {{name}}",
+      "connect_failed": "Não foi possível conectar o Lab remoto",
+      "connected_empty": "Nenhum Lab remoto conectado ainda.",
+      "loading": "Carregando Labs remotos...",
+      "load_failed": "Não foi possível carregar os Labs remotos",
+      "retry": "Tentar novamente",
+      "agent_read_toggle": "Permitir leitura de agentes locais",
+      "agent_read_toggle_for": "Permitir leitura de agentes locais para {{name}}",
+      "update_failed": "Não foi possível atualizar a configuração do Lab remoto",
+      "disconnect": "Desconectar",
+      "disconnected_success": "Desconectado de {{name}}",
+      "disconnect_failed": "Não foi possível desconectar o Lab remoto",
+      "status": {
+        "connected": "Conectado",
+        "revoked": "Revogado",
+        "unreachable": "Inacessível"
+      },
+      "role": {
+        "member": "Membro",
+        "guest": "Convidado"
+      },
+      "access": {
+        "read_write": "Leitura e escrita",
+        "read_only": "Somente leitura"
+      }
+    }
   },
   "bottom_bar": {
     "label": "Barra de status",

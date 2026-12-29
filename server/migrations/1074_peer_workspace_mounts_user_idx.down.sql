@@ -1,0 +1,1 @@
+DROP INDEX CONCURRENTLY IF EXISTS idx_peer_workspace_mounts_user_id;

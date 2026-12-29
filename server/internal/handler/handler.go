@@ -525,6 +525,14 @@ type Handler struct {
 	// which keeps plaintext storage (see internal/agentsecret). Wired in
 	// cmd/server/router.go after New.
 	AgentSecrets *agentsecret.Codec
+	// PeerSecretBox encrypts remote mpt_ tokens stored in
+	// peer_workspace_mounts. Loaded from MULTICA_PEER_SECRET_KEY or derived
+	// from MULTICA_VCS_SECRET_KEY; nil fails closed on mount connect/proxy.
+	PeerSecretBox *secretbox.Box
+	// PeerHTTPClient and PeerAssetClient handle outbound peer-to-peer HTTP
+	// traffic. Nil falls back to safe package defaults.
+	PeerHTTPClient  *http.Client
+	PeerAssetClient *http.Client
 	// PluginSurfaceTokens seal short-lived launch claims. Nil disables surface
 	// launches; wired from a domain-separated MULTICA_PLUGIN_SECRET_KEY at boot.
 	PluginSurfaceTokens *secretbox.Box
@@ -1134,7 +1142,12 @@ func (h *Handler) getWorkspaceMember(ctx context.Context, userID, workspaceID st
 	}
 	// A machine credential authenticates as its owner; its role is capped at
 	// what the people behind it could do.
-	return middleware.CapMachineRole(ctx, h.Queries, member)
+	member, err = middleware.CapMachineRole(ctx, h.Queries, member)
+	if err != nil {
+		return member, err
+	}
+	member.Role = auth.CapPeerMemberRole(ctx, userID, member.Role)
+	return member, nil
 }
 
 // patBoundToOtherWorkspace reports whether r was authenticated by a

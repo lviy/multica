@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/multica-ai/multica/server/internal/auth"
 	"github.com/multica-ai/multica/server/internal/events"
 	"github.com/multica-ai/multica/server/internal/inbox"
 	"github.com/multica-ai/multica/server/internal/runtimeapps"
@@ -408,7 +409,11 @@ func (s *Service) pendingForDecider(ctx context.Context, workspaceID, actorID, r
 // IsAdmin reports whether userID owns or administers the workspace.
 func (s *Service) IsAdmin(ctx context.Context, workspaceID, userID pgtype.UUID) bool {
 	member, err := s.q.GetMemberByUserAndWorkspace(ctx, db.GetMemberByUserAndWorkspaceParams{UserID: userID, WorkspaceID: workspaceID})
-	return err == nil && (member.Role == "owner" || member.Role == "admin")
+	if err != nil {
+		return false
+	}
+	role := auth.CapPeerMemberRole(ctx, util.UUIDToString(userID), member.Role)
+	return role == "owner" || role == "admin"
 }
 
 func personalOwner(req db.AppActionRequest) pgtype.UUID {

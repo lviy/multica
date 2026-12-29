@@ -17,6 +17,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/multica-ai/multica/server/internal/analytics"
+	"github.com/multica-ai/multica/server/internal/auth"
 	"github.com/multica-ai/multica/server/internal/cloudclient"
 	"github.com/multica-ai/multica/server/internal/featureflags"
 	"github.com/multica-ai/multica/server/internal/issuestatus"
@@ -103,19 +104,26 @@ func normalizeIssuePrefix(raw string) (string, bool) {
 const issuePrefixFormatError = "issue prefix must be 1-10 uppercase letters or digits"
 
 type WorkspaceResponse struct {
-	ID           string          `json:"id"`
-	Name         string          `json:"name"`
-	Slug         string          `json:"slug"`
-	Description  *string         `json:"description"`
-	Context      *string         `json:"context"`
-	Settings     any             `json:"settings"`
-	Repos        any             `json:"repos"`
-	IssuePrefix  string          `json:"issue_prefix"`
-	AvatarURL    *string         `json:"avatar_url"`
-	FeatureFlags map[string]bool `json:"feature_flags,omitempty"`
-	CreatedAt    string          `json:"created_at"`
-	UpdatedAt    string          `json:"updated_at"`
-	PinnedAt     *string         `json:"pinned_at,omitempty"`
+	ID             string          `json:"id"`
+	Name           string          `json:"name"`
+	Slug           string          `json:"slug"`
+	Description    *string         `json:"description"`
+	Context        *string         `json:"context"`
+	Settings       any             `json:"settings"`
+	Repos          any             `json:"repos"`
+	IssuePrefix    string          `json:"issue_prefix"`
+	AvatarURL      *string         `json:"avatar_url"`
+	FeatureFlags   map[string]bool `json:"feature_flags,omitempty"`
+	CreatedAt      string          `json:"created_at"`
+	UpdatedAt      string          `json:"updated_at"`
+	PinnedAt       *string         `json:"pinned_at,omitempty"`
+	IsPeer         bool            `json:"is_peer,omitempty"`
+	PeerMountID    string          `json:"peer_mount_id,omitempty"`
+	PeerOrigin     string          `json:"peer_origin,omitempty"`
+	PeerRole       string          `json:"peer_role,omitempty"`
+	PeerAccessMode string          `json:"peer_access_mode,omitempty"`
+	PeerStatus     string          `json:"peer_status,omitempty"`
+	AllowAgentRead bool            `json:"allow_agent_read,omitempty"`
 }
 
 func (h *Handler) evaluateWorkspaceFeatureFlags(ctx context.Context, workspaceID, userID string) map[string]bool {
@@ -221,11 +229,12 @@ func (h *Handler) ListWorkspaces(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// A task token is bound to one workspace, and Auth stamps that workspace
-	// into X-Workspace-ID. List only that one, so an agent the owner started
-	// in one workspace never sees the owner's other workspaces.
+	// A task token or peer token is bound to one workspace, and Auth stamps
+	// that workspace into X-Workspace-ID. List only that one and never merge
+	// peer mounts into machine-scoped listings.
+	actorSource := r.Header.Get("X-Actor-Source")
 	boundWorkspaceID := ""
-	if r.Header.Get("X-Actor-Source") == "task_token" {
+	if actorSource == "task_token" || actorSource == "peer_token" {
 		boundWorkspaceID = r.Header.Get("X-Workspace-ID")
 	} else if pat, ok := middleware.PersonalAccessTokenFromContext(r.Context()); ok && pat.WorkspaceID != "" {
 		boundWorkspaceID = pat.WorkspaceID
@@ -242,12 +251,22 @@ func (h *Handler) ListWorkspaces(w http.ResponseWriter, r *http.Request) {
 			Context: ws.Context, Repos: ws.Repos, IssuePrefix: ws.IssuePrefix,
 			IssueCounter: ws.IssueCounter, AvatarUrl: ws.AvatarUrl,
 			AttributionFailClosed: ws.AttributionFailClosed,
-		}, ws.Role)
+		}, auth.CapPeerMemberRole(r.Context(), userID, ws.Role))
 		if ws.PinnedAt.Valid {
 			pinnedAt := timestampToString(ws.PinnedAt)
 			item.PinnedAt = &pinnedAt
 		}
 		resp = append(resp, item)
+	}
+
+	if boundWorkspaceID == "" {
+		if mounts, mErr := h.Queries.ListPeerWorkspaceMountsByUser(r.Context(), parseUUID(userID)); mErr != nil {
+			slog.Warn("list workspaces: failed to load peer mounts", "user_id", userID, "error", mErr)
+		} else {
+			for _, m := range mounts {
+				resp = append(resp, peerMountToWorkspaceResponse(m))
+			}
+		}
 	}
 
 	writeJSON(w, http.StatusOK, resp)
@@ -369,6 +388,17 @@ func (h *Handler) CreateWorkspace(w http.ResponseWriter, r *http.Request) {
 	}
 	if isReservedSlug(req.Slug) {
 		writeError(w, http.StatusBadRequest, "slug is reserved")
+		return
+	}
+	if _, err := h.Queries.GetPeerWorkspaceMountByUserAndLocalSlug(r.Context(), db.GetPeerWorkspaceMountByUserAndLocalSlugParams{
+		UserID:    parseUUID(userID),
+		LocalSlug: req.Slug,
+	}); err == nil {
+		writeError(w, http.StatusConflict, "workspace slug conflicts with a connected peer lab")
+		return
+	} else if !errors.Is(err, pgx.ErrNoRows) {
+		slog.Warn("create workspace: peer slug lookup failed", append(logger.RequestAttrs(r), "error", err)...)
+		writeError(w, http.StatusInternalServerError, "failed to create workspace")
 		return
 	}
 
@@ -1743,6 +1773,14 @@ func (h *Handler) deleteWorkspaceDataTimed(ctx context.Context, wsID pgtype.UUID
 		{
 			name: "delete issue leaf rows",
 			run:  func() error { return deleteWorkspaceIssueLeaves(ctx, qtx, wsID) },
+		},
+		{
+			name: "delete peer grants",
+			run:  func() error { return qtx.DeletePeerGrantsByWorkspace(ctx, wsID) },
+		},
+		{
+			name: "delete peer invites",
+			run:  func() error { return qtx.DeletePeerInvitesByWorkspace(ctx, wsID) },
 		},
 		{
 			name: "delete leaf data",

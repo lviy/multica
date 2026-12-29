@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -16,13 +17,16 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/multica-ai/multica/server/internal/analytics"
+	"github.com/multica-ai/multica/server/internal/auth"
 	"github.com/multica-ai/multica/server/internal/events"
 	"github.com/multica-ai/multica/server/internal/featureflags"
+	"github.com/multica-ai/multica/server/internal/peer"
 	"github.com/multica-ai/multica/server/internal/projectaccess"
 	"github.com/multica-ai/multica/server/internal/realtime"
 	"github.com/multica-ai/multica/server/internal/service"
 	dbfx "github.com/multica-ai/multica/server/internal/testutil"
 	"github.com/multica-ai/multica/server/internal/util"
+	"github.com/multica-ai/multica/server/internal/util/secretbox"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 	"github.com/multica-ai/multica/server/pkg/featureflag"
 )
@@ -41,6 +45,7 @@ type privateRouteResolver func(f *privateRouteFixture, caller string) string
 // probed by TestEveryRouteByProjectObjectIDHidesPrivateProjects.
 var projectScopedRouteParams = map[string]privateRouteResolver{
 	"projects/{id}":                    func(f *privateRouteFixture, _ string) string { return f.projectID },
+	"projects/{projectId}":             func(f *privateRouteFixture, _ string) string { return f.projectID },
 	"resources/{resourceId}":           func(f *privateRouteFixture, _ string) string { return f.projectResource() },
 	"issue-views/{id}":                 func(f *privateRouteFixture, _ string) string { return f.projectView() },
 	"issues/{id}":                      func(f *privateRouteFixture, _ string) string { return f.issue() },
@@ -116,6 +121,7 @@ var routeParamsOutsideProjects = map[string]outsideProjectParam{
 	"handoffs/{status}":              {why: "a workflow handoff status key"},
 	"project-folders/{id}":           {why: "a workspace folder of projects"},
 	"docs/{id}":                      {why: "a workspace doc"},
+	"docs/{docId}":                   {why: "a remote workspace doc"},
 	"doc-folders/{id}":               {why: "a workspace folder of docs"},
 	"comments/{docCommentId}":        {why: "a discussion on a workspace doc"},
 	"versions/{number}":              {why: "a version of a workspace doc; the run that wrote it is recorded by id only"},
@@ -142,6 +148,10 @@ var routeParamsOutsideProjects = map[string]outsideProjectParam{
 	"install/{sessionId}":            {why: "an integration install session"},
 	"logins/{loginId}":               {why: "a Weixin login session"},
 	"w/{slug}":                       {why: "a workspace slug for the public MCP gateway"},
+	"invites/{inviteId}":             {why: "a workspace peer sharing invite"},
+	"grants/{grantId}":               {why: "a workspace peer sharing grant"},
+	"mounts/{mountId}":               {why: "the caller's own remote peer workspace mount; asset proxy visibility is enforced on the remote host and covered by TestPeerDualInstanceEndToEnd/PrivateProjectIsolation"},
+	"context/{slug}":                 {why: "the caller's own remote peer workspace mount slug", value: func(f *privateRouteFixture) string { return f.peerContextSlug() }},
 }
 
 // routePrefixesNotProbed are route trees a member session cannot probe, each
@@ -190,6 +200,10 @@ var privateProjectRouteRequests = map[string]privateRouteRequest{
 
 type privateRouteShared struct {
 	insiderID                          string
+	outsiderID                         string
+	workspaceSlug                      string
+	peerHostURL                        string
+	peerBox                            *secretbox.Box
 	agentID, runtimeID                 string
 	labelID, propertyID, quickActionID string
 	uploadDir                          string
@@ -363,6 +377,54 @@ func (f *privateRouteFixture) projectView() string {
 	})
 }
 
+// peerContextSlug mounts the fixture's workspace as a peer lab for both
+// callers so /api/peer/context/{slug}/... routes are probed end-to-end through
+// the real HTTP proxy, mpt_ auth, and remote project visibility checks. Rows
+// are tied to f.t.Cleanup so they vanish before the next route subtest and
+// never trigger PeerProxyMiddleware on local workspace probes.
+func (f *privateRouteFixture) peerContextSlug() string {
+	return f.once("peerContextSlug", func() string {
+		const localSlug = "peer-private-probe"
+		for _, userID := range []string{f.shared.insiderID, f.shared.outsiderID} {
+			token, err := auth.GeneratePeerToken()
+			if err != nil {
+				f.t.Fatalf("generate peer token: %v", err)
+			}
+			sealed, err := f.shared.peerBox.Seal([]byte(token))
+			if err != nil {
+				f.t.Fatalf("seal peer token: %v", err)
+			}
+			grantID := f.fx.Insert(f.t, "peer_grants", dbfx.Cols{
+				"workspace_id":       f.fx.WorkspaceID,
+				"user_id":            userID,
+				"invitee_email":      userID + "@example.test",
+				"peer_instance_name": "private-route-probe",
+				"role":               "member",
+				"access_mode":        "read_write",
+				"token_hash":         auth.HashToken(token),
+				"token_prefix":       token[:12],
+			})
+			f.fx.Insert(f.t, "peer_workspace_mounts", dbfx.Cols{
+				"user_id":               userID,
+				"remote_server_url":     f.shared.peerHostURL,
+				"remote_workspace_id":   f.fx.WorkspaceID,
+				"remote_workspace_slug": f.shared.workspaceSlug,
+				"local_slug":            localSlug,
+				"remote_workspace_name": "Private project routes",
+				"remote_issue_prefix":   "PRI",
+				"remote_user_id":        userID,
+				"remote_grant_id":       grantID,
+				"role":                  "member",
+				"access_mode":           "read_write",
+				"encrypted_token":       sealed,
+				"allow_agent_read":      true,
+				"status":                "connected",
+			})
+		}
+		return localSlug
+	})
+}
+
 // inboxItem is the caller's own notification about the private issue, as the
 // outsider would keep one from before they lost access to the project.
 func (f *privateRouteFixture) inboxItem(caller string) string {
@@ -463,7 +525,8 @@ func (a routeAnswer) String() string {
 // the answer a missing id gets, and a project member must not.
 func TestEveryRouteByProjectObjectIDHidesPrivateProjects(t *testing.T) {
 	fx := dbfx.New(testPool, testWorkspaceID, testUserID)
-	fx.WorkspaceID = fx.Workspace(t, "Private project routes", "private-routes-"+uuid.NewString())
+	wsSlug := "private-routes-" + uuid.NewString()
+	fx.WorkspaceID = fx.Workspace(t, "Private project routes", wsSlug)
 	fx.Member(t, fx.WorkspaceID, fx.UserID, "owner")
 	// The insider's control calls create rows no fixture names.
 	fx.Cleanup(t, `DELETE FROM project WHERE workspace_id = $1`, fx.WorkspaceID)
@@ -486,7 +549,11 @@ func TestEveryRouteByProjectObjectIDHidesPrivateProjects(t *testing.T) {
 	insiderID, insiderToken := newAdmin("Private routes insider")
 	outsiderID, outsiderToken := newAdmin("Private routes outsider")
 
-	shared := privateRouteShared{insiderID: insiderID}
+	shared := privateRouteShared{
+		insiderID:     insiderID,
+		outsiderID:    outsiderID,
+		workspaceSlug: wsSlug,
+	}
 	shared.runtimeID = fx.Runtime(t, "Private routes runtime", dbfx.Cols{"owner_id": insiderID})
 	// Anyone in the workspace may invoke the agent, so only visibility can
 	// stop the outsider from starting its runs.
@@ -513,9 +580,22 @@ func TestEveryRouteByProjectObjectIDHidesPrivateProjects(t *testing.T) {
 		AllowBy: "workspace_id",
 		Allow:   []string{fx.WorkspaceID},
 	})
+	peerKey := make([]byte, 32)
+	for i := range peerKey {
+		peerKey[i] = byte(i + 1)
+	}
+	t.Setenv("MULTICA_PEER_SECRET_KEY", base64.StdEncoding.EncodeToString(peerKey))
+	peerBox, _, boxErr := peer.LoadSecretBox()
+	if boxErr != nil {
+		t.Fatalf("load peer secret box: %v", boxErr)
+	}
+	shared.peerBox = peerBox
 	router, _ := NewRouterWithOptions(testPool, realtime.NewHub(), events.New(), analytics.NoopClient{}, nil, RouterOptions{
 		FeatureFlags: featureflag.NewService(flagProvider),
 	})
+	peerHostSrv := httptest.NewServer(router)
+	t.Cleanup(peerHostSrv.Close)
+	shared.peerHostURL = peerHostSrv.URL
 	call := func(token, method, path, body string) routeAnswer {
 		var req *http.Request
 		switch method {

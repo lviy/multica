@@ -56,6 +56,10 @@ func TestRequireHumanActor_BlocksMachineCredentials(t *testing.T) {
 		// Public MCP gateway — set in middleware/auth.go's MCPAuth.
 		// External MCP callers must never reach human-only routes.
 		{name: "mcp", actorSource: "mcp"},
+		// mpt_ cross-instance peer token — set in middleware/auth.go's mpt_
+		// branch. A remote peer visitor must never hit account-level or host
+		// peer-management endpoints.
+		{name: "peer_token", actorSource: "peer_token"},
 	}
 
 	for _, tc := range cases {

@@ -26,6 +26,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 
+	"github.com/multica-ai/multica/server/internal/auth"
+	"github.com/multica-ai/multica/server/internal/util"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 )
 
@@ -199,6 +201,7 @@ func ForPrincipals(ctx context.Context, q Querier, workspaceID pgtype.UUID, prin
 		if err != nil {
 			return Hidden{}, err
 		}
+		member.Role = auth.CapPeerMemberRole(ctx, util.UUIDToString(member.UserID), member.Role)
 		// Without private projects only a guest has anything hidden.
 		if len(private) == 0 && !IsGuestRole(member.Role) {
 			continue

@@ -55,6 +55,7 @@ func init() {
 
 	// Core commands
 	issueCmd.GroupID = groupCore
+	peerCmd.GroupID = groupCore
 	inboxCmd.GroupID = groupCore
 	docCmd.GroupID = groupCore
 	issueStatusCatalogCmd.GroupID = groupCore
@@ -90,6 +91,7 @@ func init() {
 	versionCmd.GroupID = groupAdditional
 
 	rootCmd.AddCommand(issueCmd)
+	rootCmd.AddCommand(peerCmd)
 	rootCmd.AddCommand(inboxCmd)
 	rootCmd.AddCommand(docCmd)
 	rootCmd.AddCommand(issueStatusCatalogCmd)

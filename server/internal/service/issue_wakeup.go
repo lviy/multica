@@ -13,6 +13,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/multica-ai/multica/server/internal/auth"
 	"github.com/multica-ai/multica/server/internal/dbreader"
 	"github.com/multica-ai/multica/server/internal/issuestatus"
 	"github.com/multica-ai/multica/server/internal/util"
@@ -323,6 +324,7 @@ func (s *IssueWakeupService) EditInstruction(ctx context.Context, issueID, id, m
 	if err != nil {
 		return ErrWakeupForbidden
 	}
+	membership.Role = auth.CapPeerMemberRole(ctx, util.UUIDToString(member), membership.Role)
 	w, err := q.LockIssueWakeup(ctx, id)
 	if err != nil {
 		return err
@@ -555,6 +557,7 @@ func (s *IssueWakeupService) save(ctx context.Context, issueID, member, source, 
 		if e != nil {
 			return out, ErrWakeupForbidden
 		}
+		membership.Role = auth.CapPeerMemberRole(ctx, util.UUIDToString(member), membership.Role)
 		if old.CreatedBy != member && membership.Role != "owner" && membership.Role != "admin" {
 			return out, ErrWakeupForbidden
 		}
@@ -1543,6 +1546,7 @@ func (s *IssueWakeupService) Disable(ctx context.Context, issueID, id, member pg
 	if err != nil {
 		return out, ErrWakeupForbidden
 	}
+	membership.Role = auth.CapPeerMemberRole(ctx, util.UUIDToString(member), membership.Role)
 	out, err = q.LockIssueWakeup(ctx, id)
 	if err != nil {
 		return out, err

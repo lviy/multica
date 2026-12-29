@@ -5,7 +5,7 @@ import {
   type QueryClient,
 } from "@tanstack/react-query";
 import { api } from "../api";
-import type { Agent, AgentDetail, Squad, Workspace } from "../types";
+import type { Agent, AgentDetail, PeerGrant, PeerInvite, PeerMount, Squad, Workspace } from "../types";
 
 export const workspaceKeys = {
   all: (wsId: string) => ["workspaces", wsId] as const,
@@ -29,6 +29,12 @@ export const workspaceKeys = {
     ["workspaces", wsId, "squads", squadId, "briefs"] as const,
   skills: (wsId: string) => ["workspaces", wsId, "skills"] as const,
   mcpServers: (wsId: string) => ["workspaces", wsId, "mcp-servers"] as const,
+};
+
+export const peerKeys = {
+  mounts: () => ["peer", "mounts"] as const,
+  invites: (wsId: string) => ["workspaces", wsId, "peer", "invites"] as const,
+  grants: (wsId: string) => ["workspaces", wsId, "peer", "grants"] as const,
 };
 
 export function workspaceListOptions() {
@@ -279,6 +285,29 @@ export function shareLinkListOptions(wsId: string, enabled = true) {
     queryKey: workspaceKeys.shareLinks(wsId),
     queryFn: () => api.listShareLinks(wsId),
     enabled: enabled && !!wsId,
+  });
+}
+
+export function peerInviteListOptions(wsId: string) {
+  return queryOptions<PeerInvite[]>({
+    queryKey: peerKeys.invites(wsId),
+    queryFn: () => api.listPeerInvites(wsId),
+    enabled: !!wsId,
+  });
+}
+
+export function peerGrantListOptions(wsId: string) {
+  return queryOptions<PeerGrant[]>({
+    queryKey: peerKeys.grants(wsId),
+    queryFn: () => api.listPeerGrants(wsId),
+    enabled: !!wsId,
+  });
+}
+
+export function peerMountListOptions() {
+  return queryOptions<PeerMount[]>({
+    queryKey: peerKeys.mounts(),
+    queryFn: () => api.listPeerMounts(),
   });
 }
 

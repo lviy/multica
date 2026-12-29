@@ -24,6 +24,63 @@ export interface Workspace {
   created_at: string;
   updated_at: string;
   pinned_at?: string | null;
+  is_peer?: boolean;
+  peer_mount_id?: string;
+  peer_origin?: string;
+  peer_role?: string;
+  peer_access_mode?: PeerAccessMode;
+  peer_status?: PeerStatus;
+  allow_agent_read?: boolean;
+}
+
+export type PeerInviteRole = "member" | "guest";
+export type PeerAccessMode = "read_write" | "read_only";
+type PeerStatus = "connected" | "revoked" | "unreachable";
+
+export interface PeerInvite {
+  id: string;
+  workspace_id: string;
+  invitee_email: string;
+  role: PeerInviteRole;
+  access_mode: PeerAccessMode;
+  /** Present only in the creation response; list responses never expose it. */
+  pairing_code?: string;
+  status?: "pending" | "redeemed" | "revoked" | "expired";
+  expires_at: string;
+  created_at: string;
+}
+
+export interface PeerGrant {
+  id: string;
+  workspace_id: string;
+  user_id: string;
+  invitee_email: string;
+  peer_instance_name: string;
+  role: PeerInviteRole;
+  access_mode: PeerAccessMode;
+  token_prefix: string;
+  last_used_at: string | null;
+  revoked_at: string | null;
+  created_at: string;
+}
+
+export interface PeerMount {
+  id: string;
+  remote_server_url: string;
+  remote_workspace_id: string;
+  remote_workspace_slug: string;
+  local_slug: string;
+  remote_workspace_name: string;
+  remote_issue_prefix: string;
+  remote_description: string | null;
+  remote_avatar_url: string | null;
+  role: PeerInviteRole;
+  access_mode: PeerAccessMode;
+  allow_agent_read: boolean;
+  status: PeerStatus;
+  last_error: string | null;
+  created_at: string;
+  updated_at: string;
 }
 
 /**

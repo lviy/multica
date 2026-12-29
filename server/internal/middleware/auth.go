@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
@@ -17,6 +18,51 @@ import (
 	"github.com/multica-ai/multica/server/internal/util"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 )
+
+// peerLastUsedThrottle coalesces peer_grants.last_used_at updates so
+// high-frequency browsing and asset loads do not spawn unbounded DB writes.
+var peerLastUsedThrottle = struct {
+	mu   sync.Mutex
+	seen map[string]time.Time
+}{
+	seen: make(map[string]time.Time),
+}
+
+const peerLastUsedInterval = time.Minute
+
+func shouldTouchPeerGrantLastUsed(grantID string, now time.Time) bool {
+	peerLastUsedThrottle.mu.Lock()
+	defer peerLastUsedThrottle.mu.Unlock()
+	if last, ok := peerLastUsedThrottle.seen[grantID]; ok && now.Sub(last) < peerLastUsedInterval {
+		return false
+	}
+	if len(peerLastUsedThrottle.seen) >= 4096 {
+		for k, ts := range peerLastUsedThrottle.seen {
+			if now.Sub(ts) >= peerLastUsedInterval {
+				delete(peerLastUsedThrottle.seen, k)
+			}
+		}
+		if len(peerLastUsedThrottle.seen) >= 4096 {
+			clear(peerLastUsedThrottle.seen)
+		}
+	}
+	peerLastUsedThrottle.seen[grantID] = now
+	return true
+}
+
+// RejectPeerToken denies requests authenticated with a workspace-bound mpt_
+// peer access token. Mount on account-level / non-workspace route groups and
+// the plugin bridge so peer credentials cannot escape their single bound
+// workspace.
+func RejectPeerToken(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Actor-Source") == "peer_token" {
+			writeError(w, http.StatusForbidden, "peer tokens cannot access this endpoint")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
 
 func uuidToString(u pgtype.UUID) string { return util.UUIDToString(u) }
 
@@ -173,7 +219,10 @@ func Auth(queries *db.Queries, patCache *auth.PATCache, cfSigner *auth.CloudFron
 				// below erases what the client asked for. Silently
 				// swapping the target let a request for workspace B run
 				// against A (GitHub #9403).
-				if checkTaskTokenWorkspaceTarget(w, r, queries, boundWorkspaceID) {
+				// Exception: /api/peer/context/* is the read-only peer
+				// context gateway; it ignores local workspace selectors and
+				// enforces allow_agent_read per mount in its own handler.
+				if !strings.HasPrefix(r.URL.Path, "/api/peer/context/") && checkTaskTokenWorkspaceTarget(w, r, queries, boundWorkspaceID) {
 					return
 				}
 				r.Header.Set("X-User-ID", userID)
@@ -195,6 +244,56 @@ func Auth(queries *db.Queries, patCache *auth.PATCache, cfSigner *auth.CloudFron
 					TaskID:         uuidToString(tt.TaskID),
 				})
 				next.ServeHTTP(w, r.WithContext(WithTaskRun(ctx, run)))
+				return
+			}
+
+			// Peer access token: "mpt_" prefix. Issued by a host workspace
+			// when a guest instance redeems a one-time pairing code. Strictly
+			// bound to a single (user_id, workspace_id, role, access_mode)
+			// row in peer_grants. Queried directly against PostgreSQL so
+			// host revocation takes effect immediately with zero cache lag.
+			if strings.HasPrefix(tokenString, auth.PeerTokenPrefix) {
+				if queries == nil {
+					http.Error(w, `{"error":"invalid token"}`, http.StatusUnauthorized)
+					return
+				}
+				hash := auth.HashToken(tokenString)
+				grant, err := queries.GetActivePeerGrantByTokenHash(r.Context(), hash)
+				if err != nil {
+					slog.Warn("auth: invalid or revoked peer token", "path", r.URL.Path, "error", err)
+					http.Error(w, `{"error":"invalid token"}`, http.StatusUnauthorized)
+					return
+				}
+				userID := uuidToString(grant.UserID)
+				if rejectDeniedUser(w, r, userID, "", "peer_token") {
+					return
+				}
+				if grant.AccessMode == "read_only" &&
+					r.Method != http.MethodGet &&
+					r.Method != http.MethodHead &&
+					r.Method != http.MethodOptions {
+					writeError(w, http.StatusForbidden, "peer access is read-only")
+					return
+				}
+				boundWorkspaceID := uuidToString(grant.WorkspaceID)
+				if checkPeerTokenWorkspaceTarget(w, r, queries, boundWorkspaceID) {
+					return
+				}
+				r.Header.Set("X-User-ID", userID)
+				r.Header.Set("X-Workspace-ID", boundWorkspaceID)
+				r.Header.Set("X-Actor-Source", "peer_token")
+				r = r.WithContext(auth.WithPeerRoleCap(r.Context(), userID, grant.Role))
+
+				if shouldTouchPeerGrantLastUsed(uuidToString(grant.ID), time.Now()) {
+					grantID := grant.ID
+					go func() {
+						ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+						defer cancel()
+						_ = queries.UpdatePeerGrantLastUsed(ctx, grantID)
+					}()
+				}
+
+				next.ServeHTTP(w, r)
 				return
 			}
 

@@ -47,6 +47,14 @@ type WorkspaceScopedPATResolver interface {
 	ResolveTokenForWorkspace(ctx context.Context, token, workspaceID string) (userID string, ok bool)
 }
 
+// PeerTokenResolver resolves a P2P peer access token (mpt_) to its bound
+// (grantID, userID, workspaceID, role) and checks active grant status before
+// delivering WebSocket frames.
+type PeerTokenResolver interface {
+	ResolvePeerToken(ctx context.Context, token string) (grantID, userID, workspaceID, role string, ok bool)
+	IsPeerGrantActive(ctx context.Context, grantID string) (bool, error)
+}
+
 // ScopeAuthorizer decides whether a connection (identified by userID +
 // workspaceID) is allowed to subscribe to a given scope. Implementations
 // typically perform a DB lookup on the underlying resource (task / chat
@@ -241,6 +249,7 @@ type Client struct {
 	send        chan []byte
 	userID      string
 	workspaceID string
+	peerGrantID string // non-empty for mpt_-authenticated connections; scopes isolation & revoke
 	writeMu     sync.Mutex // serializes application writes and the final removal notice
 	stopped     atomic.Bool
 
@@ -318,7 +327,8 @@ type Hub struct {
 	memberRemovalPending atomic.Int64
 	memberRemovalDropped atomic.Int64
 
-	authorizer ScopeAuthorizer
+	authorizer   ScopeAuthorizer
+	peerResolver PeerTokenResolver
 
 	// Subscription lifecycle hooks. Both can be nil.
 	onFirstSubscriber SubscriptionCallback
@@ -336,6 +346,37 @@ func NewHub() *Hub {
 		writeMembership: make(chan membershipWriteRequest, maxMembershipBatch),
 		memberRemovals:  make(chan memberRemovalJob, memberRemovalQueueSize),
 	}
+}
+
+// SetPeerTokenResolver wires a PeerTokenResolver for authenticating mpt_
+// tokens on /ws connections. Safe to call before Run.
+func (h *Hub) SetPeerTokenResolver(r PeerTokenResolver) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.peerResolver = r
+}
+
+// Upgrade upgrades an HTTP connection to WebSocket using the hub's origin
+// allowlist and applies inboundReadLimit.
+func Upgrade(w http.ResponseWriter, r *http.Request) (*websocket.Conn, error) {
+	conn, err := upgrader.Upgrade(w, r, nil)
+	if err != nil {
+		return nil, err
+	}
+	conn.SetReadLimit(inboundReadLimit)
+	return conn, nil
+}
+
+// ReadFirstAuthToken reads the first WebSocket frame expecting a JSON auth
+// payload (`{"type":"auth","payload":{"token":"..."}}`).
+func ReadFirstAuthToken(conn *websocket.Conn) (token, errMsg string, closed bool) {
+	return firstMessageAuth(conn)
+}
+
+// AuthenticateLocalToken validates a local JWT or mul_ PAT string and returns
+// the user ID or a JSON error body.
+func AuthenticateLocalToken(tokenStr string, pr PATResolver, ctx context.Context) (string, string) {
+	return authenticateToken(tokenStr, "", pr, ctx)
 }
 
 // SetAuthorizer wires a ScopeAuthorizer into the hub. Safe to call before Run.
@@ -620,6 +661,9 @@ func (h *Hub) fanoutAllDedup(message []byte, excludeWorkspace, eventID string) {
 	var slow []*Client
 	var sent int64
 	for client := range h.clients {
+		if client.peerGrantID != "" {
+			continue
+		}
 		if excludeWorkspace != "" && client.workspaceID == excludeWorkspace {
 			continue
 		}
@@ -758,6 +802,39 @@ func (h *Hub) Snapshot() map[string]any {
 		"membership_removals_pending":       h.memberRemovalPending.Load(),
 		"membership_removals_dropped_total": h.memberRemovalDropped.Load(),
 	}
+}
+
+// authenticateTokenForWorkspace validates a JWT, PAT, or mpt_ peer token
+// against the target workspaceID. For peer tokens, peerGrantID is non-empty so
+// the Hub enforces single-workspace isolation and immediate revocation.
+func authenticateTokenForWorkspace(tokenStr, workspaceID string, pr PATResolver, peerR PeerTokenResolver, ctx context.Context) (userID, peerGrantID, errMsg string) {
+	if strings.HasPrefix(tokenStr, auth.PeerTokenPrefix) {
+		if peerR == nil {
+			return "", "", `{"error":"invalid token"}`
+		}
+		grantID, uid, boundWS, grantRole, ok := peerR.ResolvePeerToken(ctx, tokenStr)
+		if !ok {
+			return "", "", `{"error":"invalid token"}`
+		}
+		if boundWS != workspaceID {
+			return "", "", `{"error":"peer token is bound to a different workspace"}`
+		}
+		if grantRole == "guest" {
+			return "", "", `{"error":"not a member of this workspace"}`
+		}
+		if msg := accountDeletedMessage(ctx, uid); msg != "" {
+			return "", "", msg
+		}
+		if auth.IsTemporarilyDisabledUserID(uid) {
+			return "", "", wsAccountDisabledMessage
+		}
+		if msg := accessDeniedMessage(ctx, uid, ""); msg != "" {
+			return "", "", msg
+		}
+		return uid, grantID, ""
+	}
+	uid, errStr := authenticateToken(tokenStr, workspaceID, pr, ctx)
+	return uid, "", errStr
 }
 
 // authenticateToken validates a JWT or PAT string and returns the user ID.
@@ -940,6 +1017,7 @@ func HandleWebSocket(hub *Hub, mc MembershipChecker, pr PATResolver, resolveSlug
 	}
 
 	var userID string
+	var peerGrantID string
 	if cookie, err := r.Cookie(auth.AuthCookieName); err == nil && cookie.Value != "" {
 		uid, errMsg := authenticateToken(cookie.Value, workspaceID, pr, r.Context())
 		if errMsg != "" {
@@ -978,7 +1056,10 @@ func HandleWebSocket(hub *Hub, mc MembershipChecker, pr PATResolver, resolveSlug
 			writeWSAuthErrorAndClose(conn, []byte(errMsg), "workspace_id", workspaceID)
 			return
 		}
-		uid, errMsg := authenticateToken(tokenStr, workspaceID, pr, r.Context())
+		hub.mu.RLock()
+		peerR := hub.peerResolver
+		hub.mu.RUnlock()
+		uid, grantID, errMsg := authenticateTokenForWorkspace(tokenStr, workspaceID, pr, peerR, r.Context())
 		if errMsg != "" {
 			writeWSAuthErrorAndClose(conn, []byte(errMsg), "workspace_id", workspaceID)
 			return
@@ -998,6 +1079,7 @@ func HandleWebSocket(hub *Hub, mc MembershipChecker, pr PATResolver, resolveSlug
 			return
 		}
 		userID = uid
+		peerGrantID = grantID
 
 		if !writeWSAuthFrame(
 			conn,
@@ -1034,6 +1116,7 @@ func HandleWebSocket(hub *Hub, mc MembershipChecker, pr PATResolver, resolveSlug
 		workspaceID: workspaceID,
 		// Older clients never subscribe, so they keep the workspace stream.
 		subscribedTaskMessages: r.URL.Query().Get("task_messages") == "subscribed",
+		peerGrantID:            peerGrantID,
 	}
 	// Registered here rather than through the Run loop, so the client is in
 	// the hub before readPump can handle its first subscribe frame; a frame
@@ -1130,6 +1213,20 @@ const scopeAuthorizeTimeout = membershipLookupTimeout
 func (c *Client) handleSubscribe(scope, id string) {
 	switch scope {
 	case ScopeWorkspace, ScopeUser:
+		// Peer-authenticated connections are bound to a single workspace and
+		// must never subscribe to cross-workspace user scopes.
+		if scope == ScopeUser && c.peerGrantID != "" {
+			M.SubscribeDeniedTotal(scope).Add(1)
+			c.sendJSON(map[string]any{
+				"type": "subscribe_error",
+				"payload": map[string]string{
+					"scope": scope,
+					"id":    id,
+					"error": "forbidden",
+				},
+			})
+			return
+		}
 		// Implicit scopes — only allowed if it matches the connection identity.
 		if (scope == ScopeWorkspace && id != c.workspaceID) || (scope == ScopeUser && id != c.userID) {
 			M.SubscribeDeniedTotal(scope).Add(1)

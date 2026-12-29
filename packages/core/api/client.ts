@@ -117,6 +117,11 @@ import type {
   Workspace,
   WorkspaceRepo,
   WorkspaceMcpServer,
+  PeerInviteRole,
+  PeerAccessMode,
+  PeerInvite,
+  PeerGrant,
+  PeerMount,
   MemberWithUser,
   User,
   Skill,
@@ -728,6 +733,13 @@ import {
   GithubStarCheckResponseSchema,
   GithubStarActionResponseSchema,
   RecentDesktopClientsResponseSchema,
+  PeerInviteSchema,
+  PeerInviteListSchema,
+  PeerGrantListSchema,
+  PeerMountSchema,
+  PeerMountListSchema,
+  EMPTY_PEER_INVITE,
+  EMPTY_PEER_MOUNT,
   type IssueView,
   type IssueViewPreference,
   type CreateIssueViewRequest,
@@ -5144,6 +5156,95 @@ export class ApiClient {
 
   async revokeInvitation(workspaceId: string, invitationId: string): Promise<void> {
     await this.fetch(`/api/workspaces/${workspaceId}/invitations/${invitationId}`, {
+      method: "DELETE",
+    });
+  }
+
+  // P2P cross-instance sharing (host-side invites and grants).
+  async listPeerInvites(workspaceId: string): Promise<PeerInvite[]> {
+    const raw = await this.fetch<unknown>(`/api/workspaces/${encodeURIComponent(workspaceId)}/peer/invites`);
+    return parseWithFallback(raw, PeerInviteListSchema, [] as PeerInvite[], {
+      endpoint: "GET /api/workspaces/{id}/peer/invites",
+    });
+  }
+
+  async createPeerInvite(workspaceId: string, data: {
+    invitee_email: string;
+    role: PeerInviteRole;
+    access_mode: PeerAccessMode;
+    expires_in_hours?: number;
+  }): Promise<PeerInvite> {
+    const raw = await this.fetch<unknown>(`/api/workspaces/${encodeURIComponent(workspaceId)}/peer/invites`, {
+      method: "POST",
+      body: JSON.stringify(data),
+    });
+    const invite = parseWithFallback(raw, PeerInviteSchema, EMPTY_PEER_INVITE, {
+      endpoint: "POST /api/workspaces/{id}/peer/invites",
+    });
+    if (!invite.id || !invite.pairing_code) throw new Error("Invalid peer invite response");
+    return invite;
+  }
+
+  async revokePeerInvite(workspaceId: string, inviteId: string): Promise<void> {
+    await this.fetch(`/api/workspaces/${encodeURIComponent(workspaceId)}/peer/invites/${encodeURIComponent(inviteId)}`, {
+      method: "DELETE",
+    });
+  }
+
+  async listPeerGrants(workspaceId: string): Promise<PeerGrant[]> {
+    const raw = await this.fetch<unknown>(`/api/workspaces/${encodeURIComponent(workspaceId)}/peer/grants`);
+    return parseWithFallback(raw, PeerGrantListSchema, [] as PeerGrant[], {
+      endpoint: "GET /api/workspaces/{id}/peer/grants",
+    });
+  }
+
+  async revokePeerGrant(workspaceId: string, grantId: string): Promise<void> {
+    await this.fetch(`/api/workspaces/${encodeURIComponent(workspaceId)}/peer/grants/${encodeURIComponent(grantId)}`, {
+      method: "DELETE",
+    });
+  }
+
+  // P2P cross-instance sharing (guest-side mounts).
+  async listPeerMounts(): Promise<PeerMount[]> {
+    const raw = await this.fetch<unknown>("/api/peer/mounts");
+    return parseWithFallback(raw, PeerMountListSchema, [] as PeerMount[], {
+      endpoint: "GET /api/peer/mounts",
+    });
+  }
+
+  async connectPeerMount(data: {
+    pairing_code: string;
+    local_slug?: string;
+    allow_agent_read?: boolean;
+  }): Promise<PeerMount> {
+    const raw = await this.fetch<unknown>("/api/peer/mounts/connect", {
+      method: "POST",
+      body: JSON.stringify(data),
+    });
+    const mount = parseWithFallback(raw, PeerMountSchema, EMPTY_PEER_MOUNT, {
+      endpoint: "POST /api/peer/mounts/connect",
+    });
+    if (!mount.id || !mount.local_slug) throw new Error("Invalid peer mount response");
+    return mount;
+  }
+
+  async updatePeerMount(mountId: string, data: {
+    allow_agent_read?: boolean;
+    local_slug?: string;
+  }): Promise<PeerMount> {
+    const raw = await this.fetch<unknown>(`/api/peer/mounts/${encodeURIComponent(mountId)}`, {
+      method: "PATCH",
+      body: JSON.stringify(data),
+    });
+    const mount = parseWithFallback(raw, PeerMountSchema, EMPTY_PEER_MOUNT, {
+      endpoint: "PATCH /api/peer/mounts/{mountId}",
+    });
+    if (!mount.id) throw new Error("Invalid peer mount response");
+    return mount;
+  }
+
+  async disconnectPeerMount(mountId: string): Promise<void> {
+    await this.fetch(`/api/peer/mounts/${encodeURIComponent(mountId)}`, {
       method: "DELETE",
     });
   }

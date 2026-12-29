@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/multica-ai/multica/server/internal/auth"
 	"github.com/multica-ai/multica/server/internal/util"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 	"github.com/multica-ai/multica/server/pkg/featureflag"
@@ -72,16 +73,24 @@ var errWorkspaceNotFound = errors.New("workspace not found")
 // identifier" (400) from "invalid slug" (404) should use the middleware's
 // internal resolver instead — this helper collapses both cases to "" for
 // simpler handler-level checks.
+func isWorkspaceBoundActor(r *http.Request) bool {
+	switch r.Header.Get("X-Actor-Source") {
+	case "task_token", "peer_token":
+		return true
+	default:
+		return false
+	}
+}
+
 func ResolveWorkspaceIDFromRequest(r *http.Request, queries *db.Queries) string {
-	// A mat_ task token is bound to exactly one workspace by the token
-	// row. Auth middleware writes that workspace into X-Workspace-ID
-	// after stripping any client-supplied X-Actor-Source. Any other
-	// workspace identifier on the request (slug header/query, ID
-	// query, URL param) is the agent trying to widen its blast
-	// radius — ignore it. Explicit selectors that conflict with the
-	// binding were already rejected by Auth (checkTaskTokenWorkspaceTarget,
-	// GitHub #9403); this branch is the backstop.
-	if r.Header.Get("X-Actor-Source") == "task_token" {
+	// A mat_ task token or mpt_ peer token is bound to exactly one workspace
+	// by its token row. Auth middleware writes that workspace into
+	// X-Workspace-ID after stripping any client-supplied X-Actor-Source. Any
+	// other workspace identifier on the request (slug header/query, ID query,
+	// URL param) is the caller trying to widen its blast radius — ignore it.
+	// Explicit selectors that conflict with the binding were already rejected
+	// by Auth; this branch is the backstop.
+	if isWorkspaceBoundActor(r) {
 		return r.Header.Get("X-Workspace-ID")
 	}
 	if id := WorkspaceIDFromContext(r.Context()); id != "" {
@@ -121,11 +130,11 @@ type workspaceResolver func(r *http.Request) (string, error)
 // TODO: cache slug→UUID lookup (slug is immutable, safe to cache with short TTL)
 func resolveWorkspaceUUID(queries *db.Queries) workspaceResolver {
 	return func(r *http.Request) (string, error) {
-		// Task-token-authenticated requests must operate on the
-		// token's bound workspace. The auth middleware wrote that ID
-		// into X-Workspace-ID; nothing the agent can put on the wire
-		// (slug header/query, id query, URL param) can override it.
-		if r.Header.Get("X-Actor-Source") == "task_token" {
+		// Task-token and peer-token authenticated requests must operate on
+		// the token's bound workspace. The auth middleware wrote that ID
+		// into X-Workspace-ID; nothing the caller puts on the wire can
+		// override it.
+		if isWorkspaceBoundActor(r) {
 			id := r.Header.Get("X-Workspace-ID")
 			if id == "" {
 				return "", errWorkspaceNotFound
@@ -214,16 +223,19 @@ func buildMiddleware(queries *db.Queries, resolve workspaceResolver, roles []str
 				return
 			}
 
-			// Final task-token binding check: even when the workspace
+			// Final single-workspace binding check: even when the workspace
 			// was resolved from a chi URL parameter
-			// (RequireWorkspaceMemberFromURL), the agent must not be
-			// allowed to operate on a workspace other than the one
-			// stamped into its task token. This is the catch-all
-			// behind resolveWorkspaceUUID's earlier check. MUL-2600.
-			if r.Header.Get("X-Actor-Source") == "task_token" {
+			// (RequireWorkspaceMemberFromURL), a task_token or peer_token
+			// must not operate on a workspace other than the one stamped into
+			// its token.
+			if isWorkspaceBoundActor(r) {
 				bound := r.Header.Get("X-Workspace-ID")
 				if bound == "" || workspaceID != bound {
-					writeError(w, http.StatusForbidden, "task token is bound to a different workspace")
+					msg := errTaskTokenWorkspaceMismatch
+					if r.Header.Get("X-Actor-Source") == "peer_token" {
+						msg = errPeerTokenWorkspaceMismatch
+					}
+					writeError(w, http.StatusForbidden, msg)
 					return
 				}
 			}
@@ -266,6 +278,7 @@ func buildMiddleware(queries *db.Queries, resolve workspaceResolver, roles []str
 				writeError(w, http.StatusInternalServerError, "failed to resolve workspace role")
 				return
 			}
+			member.Role = auth.CapPeerMemberRole(r.Context(), userID, member.Role)
 			if member.Role == "guest" && !GuestMayRequest(r) {
 				RefuseGuest(w, r)
 				return

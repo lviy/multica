@@ -326,6 +326,42 @@ func writeWorkspaceContext(b *strings.Builder, ctx TaskContextForEnv) {
 	b.WriteString("\n\n")
 }
 
+// writePeerWorkspaces advertises only remote Labs whose owner explicitly
+// enabled Agent reads. All fields are remote-controlled display data: slugs
+// must remain safe command tokens, and the other fields are flattened by the
+// existing brief sanitizer so none can inject Markdown headings or directives.
+func writePeerWorkspaces(b *strings.Builder, ctx TaskContextForEnv) {
+	if len(ctx.PeerWorkspaces) == 0 {
+		return
+	}
+	var lines strings.Builder
+	for _, workspace := range ctx.PeerWorkspaces {
+		slug := sanitizeBriefCodeToken(workspace.Slug)
+		if slug == "" {
+			continue
+		}
+		name := sanitizeNameForBriefMarkdown(workspace.Name)
+		if name == "" {
+			name = slug
+		}
+		fmt.Fprintf(&lines, "- **%s** (`%s`)", name, slug)
+		if description := sanitizeNameForBriefMarkdown(workspace.Description); description != "" {
+			fmt.Fprintf(&lines, " — %s", description)
+		}
+		if origin := sanitizeNameForBriefMarkdown(workspace.Origin); origin != "" {
+			fmt.Fprintf(&lines, " (source: %s)", origin)
+		}
+		lines.WriteString("\n")
+	}
+	if lines.Len() == 0 {
+		return
+	}
+	b.WriteString("## Peer Workspaces (Read-Only)\n\n")
+	b.WriteString("These remote Labs are available through the local read-only context gateway. Remote credentials are not exposed to you; use only the `multica peer` read commands.\n\n")
+	b.WriteString(lines.String())
+	b.WriteString("\nUse `multica peer list` to refresh the list and `multica peer issue ... --peer <slug>` to read remote issues. Workspace, comment, project, and doc reads are available through the corresponding `multica peer` subcommands; no write commands are provided.\n\n")
+}
+
 // BuildConnectedAppsBlock renders a compact one-line Connected Apps index for
 // fresh turns. Static MCP/CLI operating procedures live in MCP tool schemas,
 // the cached Available Commands brief entry, and `multica-platform`
@@ -1610,6 +1646,7 @@ func buildMetaSkillSegments(provider string, ctx TaskContextForEnv) (string, []b
 		mark(briefSegmentContext)
 		writeRequestingUser(&b, ctx)
 		writeWorkspaceContext(&b, ctx)
+		writePeerWorkspaces(&b, ctx)
 	}
 
 	// Quick-create's command catalogue is a single `multica issue create`

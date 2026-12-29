@@ -139,6 +139,9 @@ var workspaceDeletionManifest = map[string]workspaceDeleteAction{
 	"workspace_mcp_server":               workspaceDelete,
 	"workspace_object_purge":             workspaceDeleteSettle, // Durable purge intent for the deleted workspace's stored objects.
 	"notification_preference":            workspaceDelete,
+	"peer_grants":                        workspaceDelete,
+	"peer_invites":                       workspaceDelete,
+	"peer_workspace_mounts":              workspaceDeleteKeep, // user-scoped remote peer mounts, no local workspace_id
 	"personal_access_token":              workspaceDelete, // workspace-bound PATs are deleted; global PATs (workspace_id IS NULL) stay
 	"pinned_item":                        workspaceDelete,
 	"plugin_installation":                workspaceDelete,

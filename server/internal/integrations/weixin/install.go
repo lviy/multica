@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 
+	"github.com/multica-ai/multica/server/internal/auth"
 	"github.com/multica-ai/multica/server/internal/integrations/channel/engine"
 	"github.com/multica-ai/multica/server/internal/util"
 	"github.com/multica-ai/multica/server/internal/util/secretbox"
@@ -257,6 +258,7 @@ func authorizeLogin(ctx context.Context, q *db.Queries, session db.WeixinLoginSe
 	if err != nil {
 		return db.Member{}, ErrAccess
 	}
+	member.Role = auth.CapPeerMemberRole(ctx, util.UUIDToString(member.UserID), member.Role)
 	agent, err := q.GetAgentInWorkspace(ctx, db.GetAgentInWorkspaceParams{ID: session.AgentID, WorkspaceID: session.WorkspaceID})
 	if err != nil || agent.ArchivedAt.Valid || !canManageAgent(member, agent) {
 		return db.Member{}, ErrAccess
@@ -395,6 +397,7 @@ func (s *InstallService) Revoke(ctx context.Context, installation, workspace, ac
 	if err != nil {
 		return err
 	}
+	member.Role = auth.CapPeerMemberRole(ctx, util.UUIDToString(actor), member.Role)
 	agent, err := q.GetAgentInWorkspace(ctx, db.GetAgentInWorkspaceParams{ID: row.AgentID, WorkspaceID: workspace})
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return err
