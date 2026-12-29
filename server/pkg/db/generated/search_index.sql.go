@@ -203,9 +203,12 @@ func (q *Queries) ListSearchIndexChanges(ctx context.Context, arg ListSearchInde
 }
 
 const listSearchIndexCommentsByIDs = `-- name: ListSearchIndexCommentsByIDs :many
-SELECT id, issue_id, content, created_at, deleted_at
-FROM comment
-WHERE workspace_id = $1 AND id = ANY($2::uuid[])
+SELECT c.id, c.issue_id, c.content, c.created_at, c.deleted_at
+FROM comment c
+JOIN issue i ON i.id = c.issue_id AND i.workspace_id = c.workspace_id
+WHERE c.workspace_id = $1
+  AND c.id = ANY($2::uuid[])
+  AND i.origin_type IS DISTINCT FROM 'wetalk_chat'
 `
 
 type ListSearchIndexCommentsByIDsParams struct {
@@ -222,6 +225,8 @@ type ListSearchIndexCommentsByIDsRow struct {
 }
 
 // Tombstoned comments are returned so the caller can report them as deleted.
+// Comments on hidden wetalk_chat backing issues are omitted so they never leak
+// into client-side local search indexes.
 func (q *Queries) ListSearchIndexCommentsByIDs(ctx context.Context, arg ListSearchIndexCommentsByIDsParams) ([]ListSearchIndexCommentsByIDsRow, error) {
 	rows, err := q.db.Query(ctx, listSearchIndexCommentsByIDs, arg.WorkspaceID, arg.Ids)
 	if err != nil {
@@ -305,7 +310,9 @@ CROSS JOIN LATERAL (
     FROM comment cm
     WHERE cm.issue_id = i.id AND cm.deleted_at IS NULL
 ) c
-WHERE i.workspace_id = $1 AND i.number > $2
+WHERE i.workspace_id = $1
+  AND i.number > $2
+  AND i.origin_type IS DISTINCT FROM 'wetalk_chat'
 ORDER BY i.number
 LIMIT $3
 `
@@ -362,7 +369,9 @@ func (q *Queries) ListSearchIndexIssueSizes(ctx context.Context, arg ListSearchI
 
 const listSearchIndexIssuesByIDs = `-- name: ListSearchIndexIssuesByIDs :many
 SELECT id, workspace_id, title, description, status, priority, assignee_type, assignee_id, creator_type, creator_id, parent_issue_id, acceptance_criteria, context_refs, position, due_date, created_at, updated_at, number, project_id, origin_type, origin_id, first_executed_at, start_date, metadata, stage, properties, revision, last_activity_at, triage_state, duplicate_of_issue_id, requester_user_id, description_revision, status_changed_at FROM issue
-WHERE workspace_id = $1 AND id = ANY($2::uuid[])
+WHERE workspace_id = $1
+  AND id = ANY($2::uuid[])
+  AND origin_type IS DISTINCT FROM 'wetalk_chat'
 `
 
 type ListSearchIndexIssuesByIDsParams struct {
@@ -576,6 +585,7 @@ FROM (
            (COALESCE(pg_column_size(iss.metadata), 0) + COALESCE(pg_column_size(iss.properties), 0))::bigint AS field_bytes
     FROM issue iss
     WHERE iss.workspace_id = $1
+      AND iss.origin_type IS DISTINCT FROM 'wetalk_chat'
     OFFSET 0
 ) i
 LEFT JOIN (

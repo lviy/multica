@@ -2785,6 +2785,13 @@ type WeixinLoginSession struct {
 	CreatedAt       pgtype.Timestamptz `json:"created_at"`
 }
 
+type WetalkDiscussionIssueBinding struct {
+	InstallationID pgtype.UUID        `json:"installation_id"`
+	DiscussionID   string             `json:"discussion_id"`
+	IssueID        pgtype.UUID        `json:"issue_id"`
+	UpdatedAt      pgtype.Timestamptz `json:"updated_at"`
+}
+
 type Workspace struct {
 	ID           pgtype.UUID        `json:"id"`
 	Name         string             `json:"name"`

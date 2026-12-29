@@ -561,6 +561,11 @@ AND NOT ($2::text = 'member' AND EXISTS (
       )
 ))
 AND ($6::uuid IS NULL OR EXISTS (SELECT 1 FROM issue WHERE issue.id = $6 FOR KEY SHARE))
+AND NOT ($2::text = 'member' AND EXISTS (
+    SELECT 1 FROM issue wetalk_issue
+    WHERE wetalk_issue.id = $6
+      AND wetalk_issue.origin_type = 'wetalk_chat'
+))
 RETURNING id, workspace_id, recipient_type, recipient_id, type, severity, issue_id, title, body, read, archived, created_at, actor_type, actor_id, details, section, snoozed_until, snoozed_at, returned_at, settled_at, result_at
 `
 
@@ -598,6 +603,8 @@ type CreateInboxItemParams struct {
 // foreign key used to take. A row for an issue that is being deleted waits for
 // the delete and then is not written, the same quiet skip as a missing
 // recipient.
+// WeTalk auto-created backing issues (origin_type = 'wetalk_chat') stay hidden
+// from human inboxes; replies flow back into the originating WeTalk discussion.
 func (q *Queries) CreateInboxItem(ctx context.Context, arg CreateInboxItemParams) (InboxItem, error) {
 	row := q.db.QueryRow(ctx, createInboxItem,
 		arg.WorkspaceID,

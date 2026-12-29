@@ -566,6 +566,10 @@ deleted_weixin_account_states AS (
     DELETE FROM weixin_account_state
     WHERE installation_id IN (SELECT id FROM ws_channel_installations)
 ),
+deleted_wetalk_discussion_issue_bindings AS (
+    DELETE FROM wetalk_discussion_issue_binding
+    WHERE installation_id IN (SELECT id FROM ws_channel_installations)
+),
 deleted_workspace_composio_connections AS (
     DELETE FROM workspace_composio_connection WHERE workspace_id = $1
 ),

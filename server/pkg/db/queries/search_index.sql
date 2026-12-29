@@ -41,7 +41,9 @@ CROSS JOIN LATERAL (
     FROM comment cm
     WHERE cm.issue_id = i.id AND cm.deleted_at IS NULL
 ) c
-WHERE i.workspace_id = @workspace_id AND i.number > @after_number
+WHERE i.workspace_id = @workspace_id
+  AND i.number > @after_number
+  AND i.origin_type IS DISTINCT FROM 'wetalk_chat'
 ORDER BY i.number
 LIMIT @page_limit;
 
@@ -60,6 +62,7 @@ FROM (
            (COALESCE(pg_column_size(iss.metadata), 0) + COALESCE(pg_column_size(iss.properties), 0))::bigint AS field_bytes
     FROM issue iss
     WHERE iss.workspace_id = @workspace_id
+      AND iss.origin_type IS DISTINCT FROM 'wetalk_chat'
     OFFSET 0
 ) i
 LEFT JOIN (
@@ -75,7 +78,9 @@ LEFT JOIN (
 
 -- name: ListSearchIndexIssuesByIDs :many
 SELECT * FROM issue
-WHERE workspace_id = @workspace_id AND id = ANY(@ids::uuid[]);
+WHERE workspace_id = @workspace_id
+  AND id = ANY(@ids::uuid[])
+  AND origin_type IS DISTINCT FROM 'wetalk_chat';
 
 -- name: ListSearchIndexCommentsByIssues :many
 SELECT id, issue_id, content, created_at
@@ -86,9 +91,14 @@ WHERE workspace_id = @workspace_id
 
 -- name: ListSearchIndexCommentsByIDs :many
 -- Tombstoned comments are returned so the caller can report them as deleted.
-SELECT id, issue_id, content, created_at, deleted_at
-FROM comment
-WHERE workspace_id = @workspace_id AND id = ANY(@ids::uuid[]);
+-- Comments on hidden wetalk_chat backing issues are omitted so they never leak
+-- into client-side local search indexes.
+SELECT c.id, c.issue_id, c.content, c.created_at, c.deleted_at
+FROM comment c
+JOIN issue i ON i.id = c.issue_id AND i.workspace_id = c.workspace_id
+WHERE c.workspace_id = @workspace_id
+  AND c.id = ANY(@ids::uuid[])
+  AND i.origin_type IS DISTINCT FROM 'wetalk_chat';
 
 -- name: ListSearchIndexProjects :many
 SELECT * FROM project

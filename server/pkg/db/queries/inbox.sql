@@ -184,6 +184,13 @@ AND NOT ($2::text = 'member' AND EXISTS (
 -- the delete and then is not written, the same quiet skip as a missing
 -- recipient.
 AND ($6::uuid IS NULL OR EXISTS (SELECT 1 FROM issue WHERE issue.id = $6 FOR KEY SHARE))
+-- WeTalk auto-created backing issues (origin_type = 'wetalk_chat') stay hidden
+-- from human inboxes; replies flow back into the originating WeTalk discussion.
+AND NOT ($2::text = 'member' AND EXISTS (
+    SELECT 1 FROM issue wetalk_issue
+    WHERE wetalk_issue.id = $6
+      AND wetalk_issue.origin_type = 'wetalk_chat'
+))
 RETURNING *;
 
 -- name: MarkInboxRead :one

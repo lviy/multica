@@ -276,6 +276,10 @@ services:
       # the operator needs to set here.
       MULTICA_TELEGRAM_SECRET_KEY: ${MULTICA_TELEGRAM_SECRET_KEY:-}
       MULTICA_WEIXIN_SECRET_KEY: ${MULTICA_WEIXIN_SECRET_KEY:-}
+      # WeTalk whiteboard-bot integration. MULTICA_WETALK_SECRET_KEY is the
+      # opt-in: unset = integration disabled. It encrypts/decrypts the
+      # per-installation WeTalk API key stored in channel_installation.config.
+      MULTICA_WETALK_SECRET_KEY: ${MULTICA_WETALK_SECRET_KEY:-}
       # Tool steps shown in the streamed reply: auto (default; details in
       # private chats, kind of work in groups), off, summary or detail.
       MULTICA_TELEGRAM_TOOL_PROGRESS: ${MULTICA_TELEGRAM_TOOL_PROGRESS:-}

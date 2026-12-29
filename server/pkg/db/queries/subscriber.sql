@@ -22,8 +22,13 @@
 -- subscription written while the issue is being deleted waits for the delete
 -- and then writes nothing.
 INSERT INTO issue_subscriber (issue_id, user_type, user_id, reason)
-SELECT $1, $2, $3, $4
-WHERE EXISTS (SELECT 1 FROM issue WHERE issue.id = $1 FOR KEY SHARE)
+SELECT sqlc.arg(issue_id)::uuid, sqlc.arg(user_type)::text, sqlc.arg(user_id)::uuid, sqlc.arg(reason)::text
+WHERE EXISTS (
+    SELECT 1 FROM issue i
+    WHERE i.id = sqlc.arg(issue_id)::uuid
+      AND (sqlc.arg(user_type)::text <> 'member' OR i.origin_type IS DISTINCT FROM 'wetalk_chat')
+    FOR KEY SHARE
+)
 ON CONFLICT (issue_id, user_type, user_id) DO UPDATE
 SET reason = EXCLUDED.reason
 WHERE issue_subscriber.unsubscribed_at IS NULL

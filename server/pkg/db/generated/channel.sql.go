@@ -1190,6 +1190,9 @@ cleared_dingtalk_bot_identity AS (
 cleared_dingtalk_group_routes AS (
     DELETE FROM dingtalk_group_route WHERE installation_id IN (SELECT id FROM doomed)
 ),
+cleared_wetalk_discussion_issue_bindings AS (
+    DELETE FROM wetalk_discussion_issue_binding WHERE installation_id IN (SELECT id FROM doomed)
+),
 cleared_reply_deliveries AS (
     DELETE FROM channel_reply_delivery WHERE installation_id IN (SELECT id FROM doomed)
 ),
@@ -2661,6 +2664,9 @@ cleared_dingtalk_bot_identity AS (
 ),
 cleared_dingtalk_group_routes AS (
     DELETE FROM dingtalk_group_route WHERE installation_id IN (SELECT id FROM dead)
+),
+cleared_wetalk_discussion_issue_bindings AS (
+    DELETE FROM wetalk_discussion_issue_binding WHERE installation_id IN (SELECT id FROM dead)
 ),
 cleared_task_deliveries AS (
     DELETE FROM channel_task_delivery WHERE installation_id IN (SELECT id FROM dead)

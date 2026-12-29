@@ -1,0 +1,1 @@
+DROP INDEX CONCURRENTLY IF EXISTS idx_wetalk_discussion_issue_binding_issue_id;

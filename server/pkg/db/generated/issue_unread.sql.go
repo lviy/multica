@@ -26,6 +26,11 @@ LEFT JOIN LATERAL (
 ) run_comment ON true
 WHERE u.workspace_id = $1
   AND u.user_id = $2
+  AND NOT EXISTS (
+    SELECT 1 FROM issue wetalk_issue
+    WHERE wetalk_issue.id = u.issue_id
+      AND wetalk_issue.origin_type = 'wetalk_chat'
+  )
   -- MUL-8472: private projects the caller cannot see.
   AND ($3::uuid[] IS NULL OR NOT EXISTS (
     SELECT 1 FROM issue hidden_issue
@@ -199,6 +204,7 @@ JOIN issue_subscriber s
  AND s.reason <> 'delegated'
 JOIN member m ON m.workspace_id = i.workspace_id AND m.user_id = s.user_id
 WHERE i.id = $4
+  AND i.origin_type IS DISTINCT FROM 'wetalk_chat'
 ON CONFLICT (workspace_id, user_id, issue_id) DO UPDATE
 SET outcome = EXCLUDED.outcome,
     agent_id = EXCLUDED.agent_id,

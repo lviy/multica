@@ -41,6 +41,7 @@ import (
 	"github.com/multica-ai/multica/server/internal/integrations/telegram"
 	"github.com/multica-ai/multica/server/internal/integrations/wecom"
 	"github.com/multica-ai/multica/server/internal/integrations/weixin"
+	"github.com/multica-ai/multica/server/internal/integrations/wetalk"
 	"github.com/multica-ai/multica/server/internal/issuestatus"
 	obsmetrics "github.com/multica-ai/multica/server/internal/metrics"
 	"github.com/multica-ai/multica/server/internal/middleware"
@@ -463,6 +464,14 @@ type Handler struct {
 
 	WeixinInstall  *weixin.InstallService
 	WeixinOutbound *weixin.Outbound
+
+	// WeTalkInstall owns WeTalk whiteboard-bot installation (ValidateSession,
+	// secretbox encryption, hot reload). Nil unless MULTICA_WETALK_SECRET_KEY
+	// is set.
+	WeTalkInstall *wetalk.InstallService
+	// WeTalkOutbound pushes agent comment summaries back to bound WeTalk
+	// discussions when reply_back is enabled. Nil unless WeTalk is configured.
+	WeTalkOutbound *wetalk.Outbound
 
 	// channelFileDelivery names the channel types that can, IN THIS
 	// DEPLOYMENT, carry a file the agent produced the last hop into the

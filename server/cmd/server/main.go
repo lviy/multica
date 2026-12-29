@@ -1167,6 +1167,9 @@ func main() {
 			if h.TelegramOutbound != nil && !h.TelegramOutbound.WaitWithTimeout(5*time.Second) {
 				slog.Warn("telegram outbound workers did not exit within shutdown timeout")
 			}
+			if h.WeTalkOutbound != nil && !h.WeTalkOutbound.WaitWithTimeout(5*time.Second) {
+				slog.Warn("wetalk outbound workers did not exit within shutdown timeout")
+			}
 		},
 		// Joined so the lease renewer can issue a final release before exit;
 		// otherwise the next replica waits out the whole LeaseTTL on the far
