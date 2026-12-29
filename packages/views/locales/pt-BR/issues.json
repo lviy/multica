@@ -1460,7 +1460,15 @@
     "hook_refused": "{{name}} não foi executado.",
     "surface_loading": "Carregando {{name}}...",
     "surface_unavailable": "{{name}} não conseguiu carregar sua interface. A versão instalada pode não incluí-la.",
-    "surface_navigated": "{{name}} tentou substituir seu painel por uma página carregada de outro local. Ele foi interrompido e desconectado — avise o administrador do espaço de trabalho."
+    "surface_navigated": "{{name}} tentou substituir seu painel por uma página carregada de outro local. Ele foi interrompido e desconectado — avise o administrador do espaço de trabalho.",
+    "dock_open": "Abrir {{name}}",
+    "dock_close": "Recolher painel",
+    "dock_pin": "Fixar painel aberto",
+    "dock_unpin": "Desafixar painel",
+    "dock_left": "Encaixar na borda esquerda",
+    "dock_right": "Encaixar na borda direita",
+    "dock_drag": "Arrastar verticalmente para reposicionar",
+    "dock_resize": "Arrastar para redimensionar"
   },
   "wakeups": {
     "title": "Retomadas",

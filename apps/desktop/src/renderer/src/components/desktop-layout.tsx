@@ -44,6 +44,7 @@ import {
 import { SearchCommand } from "@multica/views/search";
 import { FloatingChat } from "@multica/views/chat/floating-chat";
 import { canUseFloatingChatSurface } from "@multica/views/chat/floating-chat-visibility";
+import { PluginSidebarDock } from "@multica/views/plugins";
 import { StarPrompt } from "@multica/views/star-prompt";
 import { WorkspaceTrialNotices } from "@multica/views/billing";
 import { WhatsNewDeck } from "@multica/views/whats-new";
@@ -769,6 +770,7 @@ export function DesktopShell() {
                           <NavigationProgress />
                           {slug && <WorkspaceTrialNotices />}
                           <TabContent />
+                          {slug && <PluginSidebarDock />}
                           {slug && !isV1Shell && <FloatingChat />}
                           {slug && <UpdatePromptCornerCard />}
                           {slug && <StarPrompt />}

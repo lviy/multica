@@ -1,4 +1,11 @@
 export { PluginPanelSection } from "./plugin-panel-section";
+export {
+  PluginSidebarDock,
+  collectSidebarPanelSurfaces,
+  pluginSidebarPanelKey,
+  SIDEBAR_DOCK_STORAGE_KEY,
+} from "./plugin-sidebar-dock";
+export type { PluginSidebarTarget, SidebarDockSide, SidebarDockState } from "./plugin-sidebar-dock";
 export { PluginSurfaceFrame } from "./plugin-surface-frame";
 export { buildSurfaceFrameDocument } from "./surface-document";
 export {

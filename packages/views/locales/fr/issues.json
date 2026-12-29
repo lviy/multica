@@ -1460,7 +1460,15 @@
     "hook_refused": "{{name}} n'a pas été exécuté.",
     "surface_loading": "Chargement de {{name}}…",
     "surface_unavailable": "{{name}} n'a pas pu charger son interface. La version installée ne la contient peut-être pas.",
-    "surface_navigated": "{{name}} a tenté de remplacer son panneau par une page chargée depuis une autre source. Il a été arrêté et déconnecté : prévenez l'administrateur de votre espace de travail."
+    "surface_navigated": "{{name}} a tenté de remplacer son panneau par une page chargée depuis une autre source. Il a été arrêté et déconnecté : prévenez l'administrateur de votre espace de travail.",
+    "dock_open": "Ouvrir {{name}}",
+    "dock_close": "Réduire le panneau",
+    "dock_pin": "Épingler le panneau",
+    "dock_unpin": "Désépingler le panneau",
+    "dock_left": "Ancrer au bord gauche",
+    "dock_right": "Ancrer au bord droit",
+    "dock_drag": "Glisser verticalement pour déplacer",
+    "dock_resize": "Glisser pour redimensionner"
   },
   "wakeups": {
     "title": "Réveils",

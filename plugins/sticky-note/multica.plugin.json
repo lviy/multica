@@ -1,0 +1,20 @@
+{
+  "manifest_version": 1,
+  "key": "lviylab.sticky-note",
+  "name": "便签",
+  "description": "边缘吸附个人便签，支持多标签、清单勾选与自动保存。",
+  "version": "1.0.0",
+  "author": { "name": "lviylab" },
+  "scopes": ["storage:user"],
+  "contributes": {
+    "surfaces": [
+      {
+        "key": "note",
+        "type": "sidebar_panel",
+        "name": "便签",
+        "entry": "ui/main.js",
+        "platforms": ["web", "desktop"]
+      }
+    ]
+  }
+}

@@ -1386,7 +1386,15 @@
     "hook_refused": "{{name}} 未被執行。",
     "surface_loading": "正在載入 {{name}}…",
     "surface_unavailable": "{{name}} 的介面無法載入，已安裝的版本可能不包含它。",
-    "surface_navigated": "{{name}} 試圖把面板替換成從別處載入的頁面。已經攔下並斷開連線，建議告知工作區管理員。"
+    "surface_navigated": "{{name}} 試圖把面板替換成從別處載入的頁面。已經攔下並斷開連線，建議告知工作區管理員。",
+    "dock_open": "展開 {{name}}",
+    "dock_close": "收合面板",
+    "dock_pin": "固定展開",
+    "dock_unpin": "取消固定",
+    "dock_left": "吸附到左側邊緣",
+    "dock_right": "吸附到右側邊緣",
+    "dock_drag": "上下拖曳調整位置",
+    "dock_resize": "拖曳調整尺寸"
   },
   "wakeups": {
     "title": "喚醒",

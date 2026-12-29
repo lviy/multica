@@ -1386,7 +1386,15 @@
     "hook_refused": "{{name}} 未被执行。",
     "surface_loading": "正在加载 {{name}}...",
     "surface_unavailable": "{{name}} 的界面无法加载，已安装的版本可能不包含它。",
-    "surface_navigated": "{{name}} 试图把面板替换成从别处加载的页面。已经拦下并断开连接，建议告知工作区管理员。"
+    "surface_navigated": "{{name}} 试图把面板替换成从别处加载的页面。已经拦下并断开连接，建议告知工作区管理员。",
+    "dock_open": "展开 {{name}}",
+    "dock_close": "收起面板",
+    "dock_pin": "固定展开",
+    "dock_unpin": "取消固定",
+    "dock_left": "吸附到左侧边缘",
+    "dock_right": "吸附到右侧边缘",
+    "dock_drag": "上下拖拽调整位置",
+    "dock_resize": "拖拽调整尺寸"
   },
   "wakeups": {
     "title": "唤醒",

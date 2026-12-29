@@ -281,6 +281,7 @@ services:
       # default. Live issue descriptions are off until
       # FF_ISSUE_DESCRIPTION_LIVE=true; the others are kill switches for
       # features that are on by default.
+      FF_PLUGINS_V1:
       FF_ISSUE_DESCRIPTION_LIVE:
       FF_LOCAL_SEARCH_INDEX:
       FF_DASHBOARD_HISTORY_365D:

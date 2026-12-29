@@ -504,6 +504,38 @@ func TestCheckCapabilitiesReportsEveryUnavailableContribution(t *testing.T) {
 	}
 }
 
+func TestHostCapabilitiesSupportsSidebarPanel(t *testing.T) {
+	host := HostCapabilities()
+	if !host.SurfaceTypes[SurfaceSidebarPanel] {
+		t.Fatal("HostCapabilities must enable sidebar_panel")
+	}
+	raw := []byte(`{
+		"manifest_version": 1,
+		"key": "lviylab.sticky-note",
+		"name": "Sticky Note",
+		"description": "Edge-docked personal scratchpad.",
+		"version": "1.0.0",
+		"author": { "name": "lviylab" },
+		"scopes": ["storage:user"],
+		"contributes": {
+			"surfaces": [{
+				"key": "note",
+				"type": "sidebar_panel",
+				"name": "便签",
+				"entry": "ui/main.js",
+				"platforms": ["web", "desktop"]
+			}]
+		}
+	}`)
+	manifest, _, err := ParseManifest(raw)
+	if err != nil {
+		t.Fatalf("ParseManifest(sidebar_panel): %v", err)
+	}
+	if err := manifest.CheckCapabilities(host); err != nil {
+		t.Fatalf("CheckCapabilities(HostCapabilities()) rejected sidebar_panel: %v", err)
+	}
+}
+
 // assertGateAgrees pins the gate to the host set in both directions: a shipped
 // capability reported as missing would fail every install of a plugin the host
 // can actually run, and an unshipped one left unreported would install a

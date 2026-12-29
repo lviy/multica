@@ -18,6 +18,8 @@ interface PluginSurfaceFrameProps {
   surface: PluginSurface;
   issueId?: string;
   className?: string;
+  /** Fill the parent container's height instead of sizing from ui.resize messages. */
+  fillHeight?: boolean;
 }
 
 /**
@@ -27,7 +29,14 @@ interface PluginSurfaceFrameProps {
  * boundary and is always `sandbox="allow-scripts"` without
  * `allow-same-origin`; see buildSurfaceFrameDocument.
  */
-export function PluginSurfaceFrame({ wsId, installation, surface, issueId, className }: PluginSurfaceFrameProps) {
+export function PluginSurfaceFrame({
+  wsId,
+  installation,
+  surface,
+  issueId,
+  className,
+  fillHeight = false,
+}: PluginSurfaceFrameProps) {
   const frameRef = useRef<HTMLIFrameElement>(null);
   const anchorRef = useRef<HTMLDivElement>(null);
   const [height, setHeight] = useState(DEFAULT_HEIGHT);
@@ -66,9 +75,9 @@ export function PluginSurfaceFrame({ wsId, installation, surface, issueId, class
       installationId: installation.id,
       bridgeToken: launch?.bridge_token ?? "",
       issueId,
-      onResize: setHeight,
+      onResize: fillHeight ? undefined : setHeight,
     }),
-    [installation.id, launch?.bridge_token, issueId],
+    [installation.id, launch?.bridge_token, issueId, fillHeight],
   );
 
   // The listener is armed BEFORE srcdoc is assigned. That makes the guest-first
@@ -110,9 +119,13 @@ export function PluginSurfaceFrame({ wsId, installation, surface, issueId, class
     if (themeVersion > 0) bridge.pushTheme(readThemeTokens(anchorRef.current));
   }, [themeVersion, bridge]);
 
+  const noticeClass = fillHeight
+    ? "flex h-full min-h-0 items-center justify-center px-4 py-3 text-caption text-muted-foreground"
+    : "rounded-lg border border-surface-border px-4 py-3 text-caption text-muted-foreground";
+
   if (navigated) {
     return (
-      <div ref={anchorRef} className={cn("rounded-lg border border-surface-border px-4 py-3 text-caption text-muted-foreground", className)}>
+      <div ref={anchorRef} className={cn(noticeClass, className)}>
         <PluginSurfaceNotice installation={installation} kind="navigated" />
       </div>
     );
@@ -120,7 +133,7 @@ export function PluginSurfaceFrame({ wsId, installation, surface, issueId, class
 
   if (!surfaceDocument) {
     return (
-      <div ref={anchorRef} className={cn("rounded-lg border border-surface-border px-4 py-3 text-caption text-muted-foreground", className)}>
+      <div ref={anchorRef} className={cn(noticeClass, className)}>
         {/* Three states share this box on purpose: still loading, the request
             failed, and the installed version carries no code for this surface.
             All three mean "nothing to render yet"; only the last is permanent,
@@ -132,7 +145,13 @@ export function PluginSurfaceFrame({ wsId, installation, surface, issueId, class
   }
 
   return (
-    <div ref={anchorRef} className={cn("overflow-hidden rounded-lg border border-surface-border", className)}>
+    <div
+      ref={anchorRef}
+      className={cn(
+        fillHeight ? "flex h-full min-h-0 flex-col overflow-hidden" : "overflow-hidden rounded-lg border border-surface-border",
+        className,
+      )}
+    >
       {failed ? (
         <div className="px-4 py-3 text-caption text-muted-foreground">
           <PluginSurfaceNotice installation={installation} kind="failed" />
@@ -148,8 +167,8 @@ export function PluginSurfaceFrame({ wsId, installation, surface, issueId, class
         // This is the host-authored wrapper, so same-origin is intentional. Its
         // nested plugin iframe remains opaque and owns no app credential.
         sandbox="allow-scripts allow-same-origin"
-        className="w-full border-0 bg-transparent"
-        style={{ height }}
+        className={cn("w-full border-0 bg-transparent", fillHeight && "h-full flex-1")}
+        style={fillHeight ? undefined : { height }}
       />
     </div>
   );

@@ -85,6 +85,7 @@
     "./whats-new": "./whats-new/index.ts",
     "./layout-tour": "./layout-tour/index.ts",
     "./platform": "./platform/index.ts",
+    "./plugins": "./plugins/index.ts",
     "./i18n": "./i18n/index.ts",
     "./attachments": "./attachments/index.ts",
     "./voice": "./voice/index.ts",

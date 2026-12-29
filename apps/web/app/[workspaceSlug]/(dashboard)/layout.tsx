@@ -4,6 +4,7 @@ import { Suspense } from "react";
 import { DashboardLayout } from "@multica/views/layout";
 import { SearchCommand } from "@multica/views/search";
 import { FloatingChat } from "@multica/views/chat/floating-chat";
+import { PluginSidebarDock } from "@multica/views/plugins";
 import { StarPrompt } from "@multica/views/star-prompt";
 import { WhatsNewDeck } from "@multica/views/whats-new";
 import { LayoutTour } from "@multica/views/layout-tour";
@@ -25,6 +26,7 @@ export default function Layout({ children }: { children: React.ReactNode }) {
           <>
             <SearchCommand />
             <WebNotificationBridge />
+            <PluginSidebarDock />
             <FloatingChat />
             <DashboardDesktopHandoffCard />
             <StarPrompt />
